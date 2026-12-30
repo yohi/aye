@@ -14,7 +14,7 @@
 
 - Linuxの一般ユーザー権限で動く。監視対象には読み取りしか行わない。推論リクエストを発行しない。
 - 接続先はループバックのOllamaとUnixソケットのDockerだけ。期限は接続・送信・受信の合計で2秒。
-- リモート、automount、種類の分からないマウントに `statvfs` や `lstat` を行わない。リモートマウントの容量取得はOwner決定によりMVP対象外。
+- リモート、automount、種類の分からないマウントに `statvfs`、`lstat`、`readlink`、`connect` を行わない。リモートマウントの容量取得はOwner決定によりMVP対象外。
 - 引数、環境変数、Prompt、Token、接続先のパスやURL、応答本文、例外の詳細を表示・保存・送信しない。失敗理由は `reason` モジュールの固定語句だけを使う。
 - 経過・期限・間隔は `CLOCK_BOOTTIME`、UNIX時刻は表示とJSONだけに使う。
 - 更新間隔はリソース・ストレージ・Agentが2秒、Ollama・Dockerが10秒。
@@ -27,8 +27,8 @@
 
 計画書のコードを一時フォルダに取り出し、本体を `todo!()` にした全Task分の枠と組み合わせて確かめた。製品コードは作成していない。
 
-- **確認済み:** テスト71件のコンパイル、`cargo clippy --all-targets -- -D warnings`、71件すべてが未実装を理由に失敗すること(RED)。
-- **未確認:** テストが通ること(GREEN)、Taskを1つずつ積み上げた各段階でのコンパイル、`cargo fmt --check`、Task 7の端末復元の確認、Task 9の実機検証。いずれも実装時に確認し、それまで合格とみなさない。
+- **確認済み(計画書の作者による確認。独立した検証ではない):** テスト77件(初回是正の71件と、再指摘で追加した6件)のコンパイル、`cargo clippy --all-targets -- -D warnings`、77件すべてが未実装を理由に失敗すること(RED)。
+- **未確認:** テストが通ること(GREEN)、Taskを1つずつ積み上げた各段階でのコンパイル、`cargo fmt --check`、Task 7の端末復元の確認、Task 9の実機検証と受入条件の判定。いずれも実装時に確認し、それまで合格とみなさない。
 
 ## Review Focus
 
@@ -287,12 +287,22 @@ pub enum MountKind { Local, Tmpfs, Remote, Hidden }
 #[derive(Clone, Debug)]
 pub struct Mount { pub path: PathBuf, pub fs_type: String, pub kind: MountKind, pub device: String }
 #[derive(Clone, Debug, Default)]
-pub struct MountTable { pub mounts: Vec<Mount>, pub proc_hides_pids: bool }
+pub struct MountTable {
+    pub mounts: Vec<Mount>,
+    /// Noneは確認できなかったことを表す
+    pub proc_hides_pids: Option<bool>,
+}
 impl MountTable {
     pub fn read(r: &Roots) -> Result<Self, Failure> { todo!() }
     /// pathに至るマウントがすべてLocalかTmpfsならtrue。ファイルには触れない
     pub fn is_safe(&self, path: &Path) -> bool { todo!() }
 }
+/// リンクならSome(リンク先)、それ以外の実体ならNone
+pub type Probe<'a> = &'a dyn Fn(&Path) -> std::io::Result<Option<PathBuf>>;
+/// 本番用のProbe。symlink_metadataとread_linkを使い、リンクはたどらない
+pub fn probe_link(path: &Path) -> std::io::Result<Option<PathBuf>> { todo!() }
+/// リンクを1段ずつ解決し、リンクを含まない絶対パスを返す
+pub fn resolve_local(path: &Path, mounts: &MountTable, probe: Probe<'_>) -> Result<PathBuf, Failure> { todo!() }
 pub fn statvfs(path: &Path) -> Result<DiskUsage, Failure> { todo!() }
 /// measureは安全なLocalにだけ呼ぶ。本番ではstatvfsを渡す
 pub fn read_filesystems(t: &MountTable, now: Stamp, measure: &dyn Fn(&Path) -> Result<DiskUsage, Failure>) -> Vec<Filesystem> { todo!() }
@@ -315,7 +325,9 @@ pub fn read_gpus(r: &Roots, now: Stamp) -> Result<Vec<Gpu>, Failure> { todo!() }
 - `Local` は `ext2 ext3 ext4 xfs btrfs zfs f2fs vfat exfat ntfs ntfs3 fuseblk`、`Tmpfs` は `tmpfs`、`Remote` は `nfs nfs4 cifs smb3 ceph 9p fuse.sshfs`、それ以外(autofsと未知の種類を含む)は `Hidden`。
 - 一覧には `Local` と `Remote` だけを載せ、同じ `major:minor` は最初の1件だけ残す。`Remote` と、安全でない経路にある `Local` は `unsupported(REMOTE)`。同じ場所に重なったマウントは、すべて経路に含めて判定する。`\040` などの8進表記は戻す。
 - 使用率は `df` と同じく `used / (used + available)`。
-- `proc_hides_pids` は、`/proc` のマウントオプションに `hidepid=` があり、値が `0` と `off` 以外のとき真とする。
+- `proc_hides_pids` は、`/proc` のマウントオプションに `hidepid=` があり、値が `0` と `off` 以外のとき `Some(true)`、それ以外は `Some(false)`。`/proc` の行が無ければ `None`。
+- `is_safe` は、経路に当てはまるマウントが1件も無ければ偽。
+- `resolve_local` は、先頭から1要素ずつ、`is_safe` を確かめた後にだけ `probe` を呼ぶ。リンクなら、リンク先(相対ならリンクのある場所が起点)に残りをつないで先頭からやり直す。`..` は解決済みの親へ戻る。安全でない場所、相対パス、40回を超えるリンクは `Definite(UNVERIFIED)`、`probe` の失敗は `classify`。
 - OS名は `etc/os-release` の `PRETTY_NAME`、kernelとhostnameは `/proc/sys/kernel/{osrelease,hostname}`、CPUは `/proc/cpuinfo`。
 - GPUは `card<数字>` だけを番号順に見る。`0x8086` はIntel、`0x1002` はAMD、`0x10de` はNVIDIA、他はID表記とし、`Intel (i915)` の形にする。AMDの使用率は、ファイルが無ければ `Unsupported`、権限不足や壊れた値なら `Unavailable`。他社は `Unsupported`。`drm` が無い場合も含め、0件なら `Definite(NO_GPU)`。
 
@@ -425,7 +437,7 @@ fn only_safe_local_mounts_are_measured() {
 7 1 0:11 / /tmp rw - tmpfs tmpfs rw
 ");
     let t = MountTable::read(&f.roots()).unwrap();
-    assert!(t.proc_hides_pids);
+    assert_eq!(t.proc_hides_pids, Some(true));
     let calls = RefCell::new(vec![]);
     let fs = read_filesystems(&t, at(0), &|p: &Path| {
         calls.borrow_mut().push(p.to_path_buf());
@@ -437,6 +449,43 @@ fn only_safe_local_mounts_are_measured() {
     for (path, safe) in [("/srv/a", true), ("/tmp/a", true), ("/auto/a", false), ("/mnt/my nas/usb/a", false), ("/automatic", true)] {
         assert_eq!(t.is_safe(Path::new(path)), safe, "{path}");
     }
+}
+
+#[test]
+fn paths_are_resolved_without_touching_unsafe_mounts() {
+    let f = FakeRoot::new();
+    f.write("proc/self/mountinfo", "1 0 8:1 / / rw - ext4 a rw\n2 1 0:7 / /run rw - tmpfs t rw\n3 1 0:9 / /nas rw - nfs4 h:/ rw\n4 1 0:8 / /auto rw - autofs x rw\n");
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert_eq!(t.proc_hides_pids, None);
+    let calls = RefCell::new(Vec::<String>::new());
+    let get = |p: &str| {
+        calls.borrow_mut().clear();
+        let r = resolve_local(Path::new(p), &t, &|p| {
+            let p = p.to_str().unwrap();
+            calls.borrow_mut().push(p.into());
+            match p {
+                "/var/run" => Ok(Some("../run".into())),
+                "/abs" => Ok(Some("/run".into())),
+                "/far" => Ok(Some("/nas/x".into())),
+                "/loop" => Ok(Some("/loop".into())),
+                "/locked/s" => Err(std::io::ErrorKind::PermissionDenied.into()),
+                "/none" => Err(std::io::ErrorKind::NotFound.into()),
+                _ => Ok(None),
+            }
+        });
+        (r, calls.borrow().clone())
+    };
+    let unsafe_path = Err(Failure::Definite(reason::UNVERIFIED));
+    assert_eq!(get("/var/run/d.sock").0, Ok("/run/d.sock".into()));
+    assert_eq!(get("/abs/d.sock").0, Ok("/run/d.sock".into()));
+    assert_eq!(get("/nas/d.sock"), (unsafe_path.clone(), vec![]));
+    assert_eq!(get("/auto/d.sock"), (unsafe_path.clone(), vec![]));
+    assert_eq!(get("/far/d.sock"), (unsafe_path.clone(), vec!["/far".to_string()]));
+    assert_eq!(get("/loop/d.sock").0, unsafe_path);
+    assert_eq!(get("run/d.sock"), (unsafe_path, vec![]));
+    assert_eq!(get("/locked/s").0, Err(Failure::Definite(reason::PERMISSION)));
+    assert_eq!(get("/none").0, Err(Failure::Definite(reason::NOT_FOUND)));
+    assert!(!MountTable::default().is_safe(Path::new("/")));
 }
 
 #[test]
@@ -476,7 +525,7 @@ fn gpu_states_are_distinct() {
 
 ```rust
 // src/collect/agents.rs
-use super::{Roots, storage::MountTable};
+use super::{Roots, storage::{MountTable, Probe}};
 use crate::{clock::Stamp, model::{Failure, Observed}};
 use serde::Serialize;
 use std::{collections::HashMap, path::Path};
@@ -498,18 +547,20 @@ pub struct Agent {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct AgentList {
     pub agents: Vec<Agent>, pub zombies: usize,
-    /// 消滅以外の理由でstatを読めなかったプロセス数
+    /// 必要な情報を読めず、Agentかどうか判定できなかったプロセス数
     pub unreadable: usize,
-    pub proc_hides_pids: bool,
+    /// hidepidで隠れているか、その有無を確認できない
+    pub view_limited: bool,
 }
+/// unreadableが0で、view_limitedが偽のときだけ完全
 impl AgentList { pub fn is_complete(&self) -> bool { todo!() } }
 pub struct AgentScanner { roots: Roots, prev: HashMap<(u32, u64), (u64, Stamp)> }
 impl AgentScanner {
     pub fn new(roots: Roots) -> Self { todo!() }
     pub fn scan(&mut self, now: Stamp) -> Result<AgentList, Failure> { todo!() }
 }
-/// existsは安全と確認した経路にだけ呼ぶ。本番ではsymlink_metadataの成否を渡す
-pub fn resolve_project(cwd: &Path, same_ns: bool, home: Option<&Path>, mounts: &MountTable, exists: &dyn Fn(&Path) -> bool) -> Result<Project, Failure> { todo!() }
+/// probeは安全と確認した経路にだけ呼ぶ。本番ではprobe_linkを渡す
+pub fn resolve_project(cwd: &Path, same_ns: bool, home: Option<&Path>, mounts: &MountTable, probe: Probe<'_>) -> Result<Project, Failure> { todo!() }
 pub fn container_id(cgroup: &str) -> Option<String> { todo!() }
 ```
 
@@ -524,13 +575,15 @@ pub fn container_id(cgroup: &str) -> Option<String> { todo!() }
 
 **決めておくこと:**
 
-- 実行ファイル名が `node` `bun` `deno`、または読めずに `comm` が `node` `node-MainThread` `bun` の場合だけ `cmdline` を読む。argv[0]の次で `-` から始まらない最初の引数のファイル名を照合し、照合関数は `Option<AgentKind>` だけを返す。`environ` は開かない。
+- 実行ファイル名が `node` `bun` `deno`、または読めずに `comm` が `node` `node-MainThread` `MainThread` `bun` `deno` の場合だけ `cmdline` を読む。argv[0]の次で `-` から始まらない最初の引数のファイル名を照合し、照合関数は `Option<AgentKind>` だけを返す。`environ` は開かない。
 - スクリプト名で判定したプロセスは、直接の子に実行ファイル名で判定した同じkindの生存プロセスがあれば除く。それ以外は除かない。
 - `stat` は最後の `)` より後ろを項目に分ける。状態 `Z` と `X` は一覧に入れず、`comm` が実行ファイル名の列と一致したものだけを `zombies` に数える。
-- 途中で消えたプロセス(NotFound、ESRCH)は飛ばす。それ以外の理由で `stat` を読めないか壊れていれば `unreadable` に数える。`/proc` 自体が読めなければ `Err`。マウント表が読めなければ空の表として扱い、どの経路も安全とみなさない。
+- 途中で消えたプロセス(NotFound、ESRCH)は飛ばす。それ以外の理由で `stat` を読めないか壊れている場合と、`cmdline` が必要なのに読めないか空の場合は、`unreadable` に数える。スクリプト名が一致しない、または引数にスクリプトが無いプロセスは無関係と判断できるので数えない。
+- `exe` を読めないだけでは `unreadable` に数えない。他のユーザーのプロセスでは普通に起こり(開発機では971個中438個)、数えると常に `partial` になるためである。この場合は `comm` で判断する。`comm` を変えている他ユーザーのAgentは見落とし得る。件数は「対応ルールで観測できた数」であり、全Agentの完全な検出を保証しないことを、READMEに書く(Owner決定)。
+- `/proc` 自体が読めなければ `Err`。マウント表が読めなければ `MountTable::default()` を使う。`view_limited` は `proc_hides_pids != Some(false)`。
 - CPUは `(utime + stime)の差 / CLK_TCK / 経過秒 × 100`。初回と `MAX_GAP_MS` を超えた後は `Pending`。`CLK_TCK` とページサイズは `rustix::param` から取る。
 - `same_ns` は `/proc/self/ns/mnt` と対象の `ns/mnt` のリンク先が一致し、かつコンテナに属さないときだけ真。読めなければ偽。
-- `resolve_project` の順序: `same_ns` でホームと一致すれば `Home`。`same_ns` でないか経路が安全でなければ、末尾が ` (deleted)` なら `Definite(UNVERIFIED)`、それ以外は `Dir(末尾の名前)`。安全なら、末尾が ` (deleted)` で実体が無ければ `Deleted`、次に `.git` を持つ最も近い祖先を `Repo`(ホームなら `Home`)、無ければ `Dir`。`.git` を調べる前にも `is_safe` で確かめる。
+- `resolve_project` の順序: `same_ns` でホームと一致すれば `Home`。`same_ns` でないか経路が安全でなければ、末尾が ` (deleted)` なら `Definite(UNVERIFIED)`、それ以外は `Dir(末尾の名前)`。安全なら、末尾が ` (deleted)` で `probe` がNotFoundなら `Deleted`、次に `.git` を持つ最も近い祖先を `Repo`(ホームなら `Home`)、無ければ `Dir`。`probe` がNotFound以外で失敗したら、そこで止めて `classify` の結果を返す。`.git` を調べる前にも `is_safe` で確かめる。
 - `container_id` は、最も外側にある `docker-<64桁hex>.scope` または `docker/<64桁hex>` を採る。
 
 **テスト補助(追記)とテスト:**
@@ -621,9 +674,32 @@ fn unreadable_processes_make_the_list_partial() {
     std::fs::create_dir(f.path("proc/3")).unwrap(); // 途中で消えたプロセス
     let l = scan(&f);
     assert_eq!((l.agents.len(), l.unreadable, l.is_complete()), (1, 1, false));
-    let g = FakeRoot::new();
-    g.write("proc/self/mountinfo", "2 1 0:5 / /proc rw - proc proc rw,hidepid=2\n");
-    assert!(!scan(&g).is_complete());
+    // hidepidあり、/procの行なし、マウント表が読めない
+    for mounts in [Some("2 1 0:5 / /proc rw - proc proc rw,hidepid=2\n"), Some("1 0 8:1 / / rw - ext4 a rw\n"), None] {
+        let g = FakeRoot::new();
+        match mounts {
+            Some(m) => g.write("proc/self/mountinfo", m),
+            None => g.deny("proc/self/mountinfo"),
+        }
+        let l = scan(&g);
+        assert_eq!((l.agents.len(), l.unreadable, l.is_complete()), (0, 0, false), "{mounts:?}");
+    }
+}
+
+#[test]
+fn only_undeterminable_processes_count_as_unreadable() {
+    let f = FakeRoot::new();
+    f.proc(ProcSpec { pid: 1, comm: "daemon", exe: "", ..Default::default() }); // exeだけ不明: 無関係
+    f.proc(ProcSpec { pid: 2, comm: "claude", exe: "", ..Default::default() }); // commで判定
+    f.proc(ProcSpec { pid: 3, comm: "MainThread", exe: "", cmdline: "node\0/a/server.js\0", ..Default::default() }); // 無関係
+    f.proc(ProcSpec { pid: 4, exe: "/b/node", cmdline: "node\0", ..Default::default() }); // スクリプトなし: 無関係
+    let l = scan(&f);
+    assert_eq!((pids(&l), l.unreadable, l.is_complete()), (vec![2], 0, true));
+    f.proc(ProcSpec { pid: 5, exe: "/b/node", ..Default::default() });
+    f.deny("proc/5/cmdline");
+    f.proc(ProcSpec { pid: 6, comm: "node", exe: "", cmdline: "", ..Default::default() });
+    let l = scan(&f);
+    assert_eq!((pids(&l), l.unreadable, l.is_complete()), (vec![2], 2, false));
 }
 
 #[test]
@@ -661,7 +737,11 @@ fn project_resolution_uses_only_safe_paths() {
     let get = |cwd: &str, same_ns: bool| {
         resolve_project(Path::new(cwd), same_ns, Some(Path::new("/h")), &t, &|p| {
             calls.borrow_mut().push(p.into());
-            p == Path::new("/h/app/.git") || p == Path::new("/h/odd (deleted)")
+            match p.to_str().unwrap() {
+                "/h/app/.git" | "/h/odd (deleted)" => Ok(None),
+                "/h/locked/.git" | "/h/hidden (deleted)" => Err(std::io::ErrorKind::PermissionDenied.into()),
+                _ => Err(std::io::ErrorKind::NotFound.into()),
+            }
         })
     };
     assert_eq!(get("/h", true), Ok(Project::Home));
@@ -669,6 +749,9 @@ fn project_resolution_uses_only_safe_paths() {
     assert_eq!(get("/h/plain", true), Ok(Project::Dir("plain".into())));
     assert_eq!(get("/h/gone (deleted)", true), Ok(Project::Deleted));
     assert_eq!(get("/h/odd (deleted)", true), Ok(Project::Dir("odd (deleted)".into())));
+    for cwd in ["/h/hidden (deleted)", "/h/locked/src"] {
+        assert_eq!(get(cwd, true), Err(Failure::Definite(reason::PERMISSION)), "{cwd}");
+    }
     calls.borrow_mut().clear();
     assert_eq!(get("/h/app/src", false), Ok(Project::Dir("src".into())));
     assert_eq!(get("/nas/repo/src", true), Ok(Project::Dir("src".into())));
@@ -718,7 +801,7 @@ fn secrets_never_reach_the_model() {
 
 **確認コマンド:** `cargo test --test http_sources`。 **コミット:** `feat: Ollamaとコンテナ名の取得を追加`
 
-**Consumes:** `Clock`、`Observed`、`Failure`、`classify`。 **枠(Produces):**
+**Consumes:** `Clock`、`Observed`、`Failure`、`classify`、`MountTable`、`Probe`、`resolve_local`。 **枠(Produces):**
 
 ```rust
 // src/collect/http.rs
@@ -744,10 +827,14 @@ pub fn parse_response(raw: &[u8]) -> Result<Vec<u8>, Failure> { todo!() }
 
 ```rust
 // src/collect/docker.rs
-use super::http::{Deadline, Endpoint};
+use super::{http::{Deadline, Endpoint}, storage::{MountTable, Probe}};
 use crate::model::Failure;
-use std::{collections::BTreeMap, path::Path};
-pub fn docker_endpoint(docker_host: Option<&str>, runtime_dir: Option<&str>, exists: &dyn Fn(&Path) -> bool) -> Result<Endpoint, Failure> { todo!() }
+use std::collections::BTreeMap;
+/// 環境変数の値。外へ出さないため、DebugもSerializeも実装しない
+#[derive(Clone, Default)]
+pub struct DockerSource { pub docker_host: Option<String>, pub runtime_dir: Option<String> }
+/// 安全と確かめ、リンクを解決し終えたパスだけを返す
+pub fn docker_endpoint(src: &DockerSource, mounts: &MountTable, probe: Probe<'_>) -> Result<Endpoint, Failure> { todo!() }
 /// コンテナID -> 名前(先頭の/を除く)
 pub fn read_container_names(ep: &Endpoint, deadline: &Deadline<'_>) -> Result<BTreeMap<String, String>, Failure> { todo!() }
 ```
@@ -779,7 +866,7 @@ pub fn read_loaded_models(ep: &Endpoint, deadline: &Deadline<'_>, now: Stamp) ->
 - `parse_response` が受理するのは、`HTTP/1.0` または `HTTP/1.1` の200で、Content-Length 1個か `Transfer-Encoding: chunked` のどちらか一方だけを持つ応答。両方ある、重複する、どちらも無い、他のエンコーディング、余分なバイト、本文の上限超過は `Definite(INVALID)`。本文、終端チャンク、ヘッダーの途中で終われば `Transient(INCOMPLETE)`。chunkの拡張とtrailerは読み飛ばす。
 - 200以外は、5xxが `Transient(HTTP)`、1xx・3xx・4xxが `Definite(HTTP)`。リダイレクトは追わない。
 - JSONの誤りは `Definite(INVALID)`。`models` が無い応答も空一覧とせず `INVALID`。Docker応答は `Id` と `Names` だけの構造体で受け、`Names` が空の項目は除く。
-- `DOCKER_HOST` は、`unix://` なら採用、それ以外の値は `Unsupported(UNIX_ONLY)`。未設定なら `$XDG_RUNTIME_DIR/docker.sock` があればそれ、無ければ `/var/run/docker.sock`。
+- `DOCKER_HOST` は、`unix://` ならそのパスだけを候補とし、それ以外の値は `Unsupported(UNIX_ONLY)`。未設定なら `$XDG_RUNTIME_DIR/docker.sock`、`/var/run/docker.sock` の順。どの候補も `resolve_local` に通し、`NOT_FOUND` のときだけ次の候補へ進む。それ以外の失敗はそのまま返し、接続しない。接続には解決後のパスを使う。
 - `OLLAMA_HOST` は `http://` の有無、末尾の `/`、ポートの省略(11434)を許し、`localhost` は `127.0.0.1` とみなす。ループバック以外、`https://`、解釈できない値は `127.0.0.1:11434`。名前解決はしない。
 - Ollamaが返さなかった項目は `unavailable(NOT_REPORTED)`。`placement` は `size` と `size_vram` の両方があり `size > 0` のときだけ求める。
 
@@ -857,8 +944,8 @@ pub fn closed_port() -> Endpoint {
 ```rust
 // tests/http_sources.rs
 mod support;
-use aye::{clock::*, collect::{docker::*, http::*, ollama::*}, model::*};
-use std::{path::Path, time::{Duration, Instant}};
+use aye::{clock::*, collect::{docker::*, http::*, ollama::*, storage::MountTable}, model::*};
+use std::{cell::RefCell, time::{Duration, Instant}};
 use support::*;
 
 fn models(s: &Endpoint, ms: u64) -> Result<Vec<LoadedModel>, Failure> {
@@ -982,11 +1069,38 @@ fn endpoints_stay_local() {
     assert_eq!(ollama_endpoint(Some("localhost:9")), tcp("127.0.0.1:9"));
     assert_eq!(ollama_endpoint(Some("http://127.0.0.1:9/")), tcp("127.0.0.1:9"));
     assert_eq!(ollama_endpoint(Some("[::1]:9")), tcp("[::1]:9"));
+}
+
+#[test]
+fn docker_candidates_must_be_on_safe_mounts() {
+    let f = FakeRoot::new();
+    f.write("proc/self/mountinfo", "1 0 8:1 / / rw - ext4 a rw\n2 1 0:9 / /nas rw - nfs4 h:/ rw\n3 1 0:8 / /auto rw - autofs x rw\n");
+    let t = MountTable::read(&f.roots()).unwrap();
+    let calls = RefCell::new(0);
+    let get = |host: Option<&str>, dir: Option<&str>| {
+        *calls.borrow_mut() = 0;
+        let src = DockerSource { docker_host: host.map(Into::into), runtime_dir: dir.map(Into::into) };
+        docker_endpoint(&src, &t, &|p| {
+            *calls.borrow_mut() += 1;
+            match p.to_str().unwrap() {
+                "/var/run" => Ok(Some("/run".into())),
+                "/empty/docker.sock" | "/a/none.sock" => Err(std::io::ErrorKind::NotFound.into()),
+                _ => Ok(None),
+            }
+        })
+    };
     let unix = |p: &str| Ok(Endpoint::Unix(p.into()));
-    assert_eq!(docker_endpoint(Some("tcp://192.0.2.1:2375"), None, &|_| true), Err(Failure::Unsupported(reason::UNIX_ONLY)));
-    assert_eq!(docker_endpoint(Some("unix:///a/b.sock"), None, &|_| false), unix("/a/b.sock"));
-    assert_eq!(docker_endpoint(None, Some("/r"), &|p| p == Path::new("/r/docker.sock")), unix("/r/docker.sock"));
-    assert_eq!(docker_endpoint(None, Some("/r"), &|_| false), unix("/var/run/docker.sock"));
+    assert_eq!(get(Some("unix:///a/b.sock"), Some("/r")), unix("/a/b.sock"));
+    assert_eq!(get(None, Some("/r")), unix("/r/docker.sock"));
+    assert_eq!(get(None, Some("/empty")), unix("/run/docker.sock"));
+    assert_eq!(get(None, None), unix("/run/docker.sock"));
+    assert_eq!(get(Some("unix:///a/none.sock"), Some("/r")), Err(Failure::Definite(reason::NOT_FOUND)));
+    for (host, dir) in [(Some("unix:///nas/d.sock"), None), (Some("unix:///auto/d.sock"), None), (None, Some("/nas")), (None, Some("/auto"))] {
+        assert_eq!(get(host, dir), Err(Failure::Definite(reason::UNVERIFIED)), "{host:?} {dir:?}");
+        assert_eq!(*calls.borrow(), 0, "{host:?} {dir:?}");
+    }
+    assert_eq!(get(Some("tcp://192.0.2.1:2375"), None), Err(Failure::Unsupported(reason::UNIX_ONLY)));
+    assert_eq!(*calls.borrow(), 0);
 }
 ```
 
@@ -1037,8 +1151,8 @@ impl CpuWatch {
 
 ```rust
 // src/store.rs
-use crate::{alerts::Alert, clock::{Clock, Stamp}, history::History, model::{Failure, Observed}};
-use crate::collect::{Roots, agents::AgentList, gpu::Gpu, http::Endpoint, ollama::LoadedModel, resources::{Host, Memory}, storage::Filesystem};
+use crate::{alerts::Alert, clock::{Clock, Stamp}, history::History, model::Observed};
+use crate::collect::{Roots, agents::AgentList, docker::DockerSource, gpu::Gpu, http::Endpoint, ollama::LoadedModel, resources::{Host, Memory}, storage::Filesystem};
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 #[derive(Clone, Debug, Serialize)]
@@ -1057,12 +1171,12 @@ pub struct Snapshot {
 impl Snapshot {
     /// schema_versionは1。cloud_llm以外はPending
     pub fn empty(now: Stamp) -> Self { todo!() }
-    /// 各値にagedを適用し、外側がStaleなら内側のOkもStaleにする
+    /// 各値にagedを適用し、外側がStaleなら内側のOkもStaleにする。失効した警告も消す
     pub fn aged(&self, now: Stamp, fast_ms: u64, slow_ms: u64) -> Self { todo!() }
 }
 #[derive(Clone)]
 pub struct Config {
-    pub roots: Roots, pub docker: Result<Endpoint, Failure>, pub ollama: Endpoint,
+    pub roots: Roots, pub docker: DockerSource, pub ollama: Endpoint,
     pub fast: Duration, pub slow: Duration, pub http_timeout: Duration, pub clock: Arc<dyn Clock>,
 }
 impl Config { pub fn from_env() -> Self { todo!() } }
@@ -1110,6 +1224,9 @@ pub fn alert_line(alerts: &[Alert]) -> Option<String> { todo!() }
 
 - スレッドは `resources`(host、uptime、CPU、メモリ、Load、GPU)、`storage`、`agents`、`docker`、`ollama` の5本だけ。前の3つは `fast`、残りは `slow` 間隔。収集中はロックを持たない。スレッドは `Weak<Store>` を持ち、`Store` が破棄されたら次の周期で終わる。応答がなくても作り直さず、終了時に `join` しない。
 - 各周期を `run_guarded` で囲み、panicしたら担当する値を `Definite(INTERNAL)` で更新して次の周期へ進む。
+- `docker` は、周期ごとに `MountTable::read` と `docker_endpoint` からやり直す。失敗したら接続せず、その `Failure` で更新する。後からDockerが起動した場合にも追従できる。
+- `State` の警告は `agents` の各周期の終わりに作り直す。走査の失敗とpanicでは、先に `CpuWatch::reset` を呼ぶ。
+- `Snapshot::aged` は、適用後の `agents` が `Ok` でないか、`agents` の `observed_boot_ms` から `MAX_GAP_MS` を超えていれば、`alerts` を空にする。`Store::snapshot` は必ず `aged` を通すので、収集スレッドが止まっていても古い警告は残らない。
 - 推移には、その周期で新しく計測できた値だけを入れる。失敗、`Pending`、`Stale` では何も入れない。
 - `CpuWatch` は90%以上が続いた開始時刻を `(pid, start_ticks)` ごとに持つ。90%未満、未計測、前回から `MAX_GAP_MS` を超える空白で捨てる。300,000ms以上続いたら警告。`cwd_deleted` はホスト側だけを見る。`alerts` も、最後の `observe` から `MAX_GAP_MS` を超えていたら高CPUの警告を出さない。
 - 警告の順は、両方該当、高CPUのみ、削除のみ。同順位はCPUの大きい順。同じプロセスは1件にまとめる。
@@ -1124,7 +1241,7 @@ pub fn alert_line(alerts: &[Alert]) -> Option<String> { todo!() }
 
 ```rust
 // tests/support/mod.rs
-use aye::{alerts::Alert, collect::{agents::*, gpu::Gpu, ollama::*, resources::*, storage::*}, model::*, store::*};
+use aye::{alerts::Alert, collect::{agents::*, docker::DockerSource, gpu::Gpu, ollama::*, resources::*, storage::*}, model::*, store::*};
 
 pub fn agent(pid: u32, kind: AgentKind, cpu: Option<f64>, rss_mib: u64, project: Project) -> Agent {
     let t = at(0);
@@ -1174,7 +1291,8 @@ pub fn snapshot() -> Snapshot {
 pub fn config(f: &FakeRoot, ollama: Endpoint) -> Config {
     f.write("proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
     Config {
-        roots: f.roots(), docker: Err(Failure::Definite(reason::NOT_FOUND)), ollama,
+        roots: f.roots(), ollama,
+        docker: DockerSource { docker_host: Some(format!("unix://{}", f.path("home/d.sock").display())), runtime_dir: None },
         fast: Duration::from_millis(20), slow: Duration::from_millis(50), http_timeout: Duration::from_millis(200),
         clock: Arc::new(SystemClock),
     }
@@ -1270,6 +1388,21 @@ fn stale_outer_value_marks_inner_values() {
     let late = s.aged(at(30_001), 2_000, 10_000);
     assert_eq!(late.ollama.value.as_ref().unwrap()[0].size_bytes.status, Status::Stale);
 }
+
+#[test]
+fn cached_alerts_expire_with_their_observation() {
+    let s = snapshot();
+    assert_eq!(s.aged(at(6_000), 2_000, 10_000).alerts.len(), 1);
+    assert!(s.aged(at(6_001), 2_000, 10_000).alerts.is_empty());
+    // agentsがOkのままでも、6秒を超えた警告は残さない
+    let slow = s.aged(at(6_001), 60_000, 60_000);
+    assert_eq!((slow.agents.status, slow.alerts.len()), (Status::Ok, 0));
+    // 6秒以内でも、agentsが失効していれば残さない
+    assert!(s.aged(at(1_501), 500, 10_000).alerts.is_empty());
+    let mut gone = snapshot();
+    gone.agents = Observed::unavailable("proc", reason::INTERNAL);
+    assert!(gone.aged(at(0), 2_000, 10_000).alerts.is_empty());
+}
 ```
 
 ```rust
@@ -1363,7 +1496,7 @@ fn reasons_merge_into_one_line() {
 // tests/store.rs
 mod support;
 use aye::{model::*, store::*, view::*};
-use std::time::{Duration, Instant};
+use std::{sync::Arc, time::{Duration, Instant}};
 use support::*;
 
 #[test]
@@ -1386,6 +1519,36 @@ fn docker_failure_keeps_container_agents_visible() {
     let s = store.snapshot();
     assert_eq!((s.container_names.status, s.ollama.status), (Status::Unavailable, Status::Unavailable));
     assert!(matches!(&agent_rows(&s)[0], Row::Container { label, .. } if *label == "b".repeat(12)));
+}
+
+#[test]
+fn docker_socket_on_an_unsafe_mount_is_never_contacted() {
+    for (fs, want, contacted) in [("ext4", Status::Ok, true), ("nfs4", Status::Unavailable, false), ("autofs", Status::Unavailable, false)] {
+        let f = FakeRoot::new();
+        let s = Server::unix(f.path("home/d.sock"), ok_json(r#"[{"Id":"aaa","Names":["/lab-g"]}]"#));
+        f.write("proc/self/mountinfo", &format!("{MOUNTS}3 1 0:9 / {} rw - {fs} x rw\n", f.path("home").display()));
+        let store = Store::start(config(&f, closed_port()));
+        store.wait_ready(Duration::from_secs(2));
+        let names = store.snapshot().container_names;
+        assert_eq!((names.status, !s.requests().is_empty()), (want, contacted), "{fs}");
+        if !contacted { assert_eq!(names.reason, Some(reason::UNVERIFIED), "{fs}"); }
+    }
+}
+
+#[test]
+fn alerts_disappear_when_the_agent_collector_stops() {
+    let f = FakeRoot::new();
+    f.proc(ProcSpec { exe: "/b/claude", cwd: "/srv/aye-test-gone (deleted)".into(), ..Default::default() });
+    let clock = Arc::new(FakeClock::default());
+    let mut c = config(&f, closed_port());
+    c.clock = clock.clone();
+    c.fast = Duration::from_secs(3_600); // 2周目を起こさない
+    let store = Store::start(c);
+    wait_until("alert", || store.snapshot().alerts.len() == 1);
+    clock.set(at(6_000));
+    assert_eq!(store.snapshot().alerts.len(), 1);
+    clock.set(at(6_001));
+    assert!(store.snapshot().alerts.is_empty());
 }
 
 #[test]
@@ -1433,7 +1596,7 @@ pub fn render(cmd: Command, s: &Snapshot) -> String { todo!() }
 
 - CLIでは `fast` を500msにして `Store::start` し、`wait_ready(3秒)` の後に1回だけ出力する。
 - JSONは `status` が `Snapshot` 全体、`agents` が `schema_version` `taken_at_ms` `agents` `container_names`、`llms` が `schema_version` `taken_at_ms` `ollama` `cloud_llm`。
-- `doctor` は1行に1項目で、項目名、状態、取得元、固定の理由だけを出す。`agents` 行には、見えない・読めないプロセスがあれば `partial` と件数を添える。検出対象のAgent名も並べる。接続先は出さない。
+- `doctor` は1行に1項目で、項目名、状態、取得元、固定の理由だけを出す。`agents` 行には、走査が不完全なら `partial` と `unreadable` の件数を添える。検出対象のAgent名も並べる。接続先は出さない。
 - `agents` のテキスト出力は、`Agents: <agent_count>` の行、一覧(コンテナ行の下に内訳を字下げ)、`Zombies: N`、`RSS may include shared memory` の順。0件なら `no_agents_message`。
 - 出力は `writeln!` を使い、`BrokenPipe` は終了コード0で静かに終える。引数の誤りはclapの既定どおり2。TUIは標準入力と標準出力の両方が端末でなければ `aye: the TUI needs a terminal; try 'aye status'` を標準エラーに出し、1で終える。端末の場合の処理はTask 7でつなぎ、それまでは同じく1で終える。
 
@@ -1491,7 +1654,9 @@ fn doctor_explains_failures() {
     let out = text(&aye(&["doctor"]).stdout);
     let line = |k: &str| out.lines().find(|l| l.contains(k)).unwrap_or_else(|| panic!("{k}: {out}")).to_string();
     assert!(line("ollama").contains("unavailable") && line("ollama").contains(reason::REFUSED));
-    assert!(line("container_names").contains(reason::NOT_FOUND));
+    // ルートがoverlayなどの環境では、存在確認の前にUNVERIFIEDになる
+    let docker = line("container_names");
+    assert!(docker.contains("unavailable") && (docker.contains(reason::NOT_FOUND) || docker.contains(reason::UNVERIFIED)));
 }
 
 #[test]
@@ -1592,7 +1757,7 @@ pub fn run(store: Arc<Store>) -> std::io::Result<()> { todo!() }
 - Agent行の列は、名前12(幅90以上では24)、CPU 5、RSS 7、間隔2、残りがPROJECT。Agent名とPROJECTは `fit_head`、コンテナ名は末尾の違いが分かるよう `fit_tail`。コンテナ行のPROJECT欄は `2 agents`。幅44未満でPROJECT、幅32未満でRSSも省く。
 - 幅24未満または高さ6未満は `Terminal too small` だけを描く(入る分だけ)。
 - `graph` は値があれば最低1段は描き、`None` は空白。
-- 値が `Ok` 以外のとき、タイルの見出しは `CPU Pending` のように状態を語で出す。`Stale` は `CPU 12% Stale`。AGENTSの見出しは `agent_count`。`agents` や `ollama` が `Unavailable` なら欄内に `Unavailable: <理由>` を出し、0件とは表示しない。Agent 0件は `no_agents_message`。
+- 値が `Ok` 以外のとき、タイルの見出しは `CPU Pending` のように状態を語で出す。`Stale` は `CPU 12% Stale`。AGENTSの見出しは `agent_count` で、対応ルールで観測できた数を表す。`agents` や `ollama` が `Unavailable` なら欄内に `Unavailable: <理由>` を出し、0件とは表示しない。Agent 0件は `no_agents_message`。
 - コンテナ行のRSSは合計値だが、Overviewでは幅の都合で目安である旨を省き、AI Agents画面、CLI、READMEで示す。
 - 色は、CPUとメモリのグラフをシアン、ディスクのバーを緑(80%以上は黄)、警告を黄、補助情報を暗い灰色とする。
 - 選択できる行は、OverviewではAGENTSの表示行に続けてLLMSの行。Agent画面では一覧の行。最初の `↓` で先頭を選ぶ。Overviewの `Enter` はAI AgentsまたはLLMsへ移る。
@@ -1841,7 +2006,7 @@ fn zombies_partial_and_empty_states_are_explicit() {
     has(&show(&on(Screen::Agents), &s, 100, 24), &["AGENTS 30 live, 18 zombies", "RSS may include shared memory"]);
     s.agents = Observed::ok(AgentList::default(), "proc", at(0));
     has(&show(&on(Screen::Agents), &s, 100, 24), &["No supported agents detected"]);
-    s.agents.value.as_mut().unwrap().proc_hides_pids = true;
+    s.agents.value.as_mut().unwrap().view_limited = true;
     has(&show(&on(Screen::Agents), &s, 100, 24), &["No supported agents visible (partial scan)"]);
 }
 
@@ -1884,7 +2049,7 @@ fn long_agent_list_scrolls_to_selection() {
 - [ ] **Step 4:** Codexを起動して検出を確かめ、終了後は次の更新で一覧から消えることを確認する。Claude Code、OpenCode、Antigravityは起動中のもので確認する。
 - [ ] **Step 5:** 閉じたポート、応答しないローカルサーバー、存在しないソケットをそれぞれ指定し、10秒間、画面の時刻が進み続け、`q` を押して1秒以内に終わることを確認する。
 - [ ] **Step 6:** TUIを10分間動かし、`/proc/<pid>/stat` のCPU時間の差から平均CPU使用率を求め、開始1分後と終了時のRSS、全プロセス数、Agent数、更新間隔を記録する。RSSが増え続けていれば原因を調べる。
-- [ ] **Step 7:** README(日本語)に、概要、ビルドと起動、キー操作、CLI、対象のAgentと取得元、状態の意味、実測した負荷を書く。制約として、Intel GPUの使用率、リモートマウントの容量、Antigravity IDE版、Docker以外のコンテナ、推論状態、RSSの重複、見えないプロセスがある場合の表示を挙げる。
+- [ ] **Step 7:** README(日本語)に、概要、ビルドと起動、キー操作、CLI、対象のAgentと取得元、状態の意味、実測した負荷を書く。Agentの件数は対応ルールで観測できた数であり、全Agentの完全な検出を保証しないこと、`partial` が無くても見落としはあり得ることを、件数の説明と制約の両方に明記する。ほかの制約として、Intel GPUの使用率、リモートマウントの容量、Antigravity IDE版、Docker以外のコンテナ、推論状態、RSSの重複、見えないプロセスがある場合の表示、`comm` を変えている他ユーザーのAgentを見落とし得ること、安全と確認できない場所のDockerソケットは使わないことを挙げる。
 - [ ] **Step 8:** 下の対応表の9項目について、結果を検証記録に書く。
 - [ ] **Step 9:** 共通手順の全体確認を通し、コミットする。
 
@@ -1894,7 +2059,7 @@ fn long_agent_list_scrolls_to_selection() {
 | --- | --- | --- | --- |
 | 1 | 5画面の操作・終了 | `keys_switch_screens_and_quit`、`every_screen_draws_at_every_size` | Task 9 Step 3 |
 | 2 | 実測に基づく更新、初回を0%としない | `cpu_uses_delta_and_does_not_double_count_guest`、`missing_values_are_named_not_zero` | Step 2 |
-| 3 | Agentの起動・終了、未検出と未対応の区別 | `detects_each_agent_and_ignores_helpers`、`partial_scans_are_not_reported_as_none` | Step 4 |
+| 3 | Agentの起動・終了、未検出と未対応の区別 | `detects_each_agent_and_ignores_helpers`、`only_undeterminable_processes_count_as_unreadable`、`partial_scans_are_not_reported_as_none` | Step 4 |
 | 4 | ロード済みと推論中の区別、停止時も継続 | `llm_states_look_different`、`hanging_ollama_does_not_block_resources` | Step 5 |
 | 5 | GPU等の非対応・権限不足・不在 | `gpu_states_are_distinct` | Step 1 |
 | 6 | 秘密情報を出さない、制御しない | `secrets_never_reach_the_model`、`docker_keeps_only_id_and_name`、`configured_endpoints_never_leak` | Step 1 |
