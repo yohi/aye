@@ -166,3 +166,26 @@ fn bad_usage_and_missing_terminal_have_clear_exit_codes() {
         (Some(1), true)
     );
 }
+
+#[test]
+fn partial_scan_marks_the_zombie_count() {
+    let zombies = |s: &aye::store::Snapshot| {
+        let out = render(Command::Agents { json: false }, s);
+        out.lines()
+            .find(|l| l.starts_with("Zombies:"))
+            .map(str::to_string)
+    };
+    let complete = snapshot();
+    assert_eq!(zombies(&complete).as_deref(), Some("Zombies: 18"));
+
+    let mut unreadable = snapshot();
+    unreadable.agents.value.as_mut().unwrap().unreadable = 1;
+    let mut limited = snapshot();
+    let list = limited.agents.value.as_mut().unwrap();
+    (list.view_limited, list.zombies) = (true, 0);
+    assert_eq!(
+        zombies(&unreadable).as_deref(),
+        Some("Zombies: 18+ partial")
+    );
+    assert_eq!(zombies(&limited).as_deref(), Some("Zombies: 0+ partial"));
+}

@@ -186,12 +186,15 @@ fn agents_text(s: &Snapshot) -> String {
             None => lines.extend(agent_table(s)),
         }
     }
-    lines.push(format!(
-        "Zombies: {}",
-        short(&s.agents, |list| list.zombies.to_string())
-    ));
+    lines.push(format!("Zombies: {}", short(&s.agents, zombie_count)));
     lines.push("RSS may include shared memory".to_string());
     lines.join("\n")
+}
+
+/// 一部しか見えなければ、件数と同じ印を付ける
+fn zombie_count(list: &AgentList) -> String {
+    let partial = if list.is_complete() { "" } else { "+ partial" };
+    format!("{}{partial}", list.zombies)
 }
 
 /// 名前の列は一番長い名前に合わせる。上限を超える名前だけを省く
