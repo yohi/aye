@@ -14,6 +14,7 @@ use crate::{
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     io::{self, IsTerminal, Write},
     process::ExitCode,
@@ -343,8 +344,9 @@ fn doctor_text(s: &Snapshot) -> String {
         doctor_line("cpu_percent", &s.cpu_percent),
         doctor_line("memory", &s.memory),
         doctor_line("load", &s.load),
-        doctor_line("filesystems", &s.filesystems),
-        doctor_line("gpus", &s.gpus),
+        doctor_line("filesystems", &s.filesystems)
+            + &inner_note("capacity", &s.filesystems, |f| &f.usage),
+        doctor_line("gpus", &s.gpus) + &inner_note("usage", &s.gpus, |g| &g.usage_percent),
         doctor_line("agents", &s.agents) + &agents_note(s.agents.value.as_ref()),
         doctor_line("container_names", &s.container_names),
         doctor_line("ollama", &s.ollama),
@@ -357,6 +359,35 @@ fn doctor_line<T>(item: &str, o: &Observed<T>) -> String {
     let status = status_name(o.status);
     let reason = o.reason.unwrap_or("-");
     format!("{item:<16} {status:<12} {:<10} {reason}", o.source)
+}
+
+/// 一覧は取れても中の値が取れていなければ、その件数と理由を添える。どれのことかは書かない
+fn inner_note<T, U>(
+    what: &str,
+    list: &Observed<Vec<T>>,
+    inner: impl Fn(&T) -> &Observed<U>,
+) -> String {
+    let list = list.value.as_deref().unwrap_or_default();
+    let mut failures: BTreeMap<String, usize> = BTreeMap::new();
+    for o in list.iter().map(inner).filter(|o| o.status != Status::Ok) {
+        let reason = o.reason.map(|r| format!(": {r}")).unwrap_or_default();
+        *failures
+            .entry(format!("{}{reason}", status_name(o.status)))
+            .or_default() += 1;
+    }
+    if failures.is_empty() {
+        return String::new();
+    }
+    let count: usize = failures.values().sum();
+    let reasons: Vec<String> = failures
+        .iter()
+        .map(|(why, n)| format!("{n} {why}"))
+        .collect();
+    format!(
+        "  {what} not ok: {count} of {} ({})",
+        list.len(),
+        reasons.join(", ")
+    )
 }
 
 fn agents_note(list: Option<&AgentList>) -> String {

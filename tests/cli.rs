@@ -189,3 +189,38 @@ fn partial_scan_marks_the_zombie_count() {
     );
     assert_eq!(zombies(&limited).as_deref(), Some("Zombies: 0+ partial"));
 }
+
+#[test]
+fn doctor_counts_inner_failures_without_paths() {
+    let mut s = snapshot();
+    let doctor = |s: &aye::store::Snapshot, item: &str| {
+        let out = render(Command::Doctor, s);
+        assert!(!out.contains("SENTINEL_SECRET"), "{out}");
+        out.lines()
+            .find(|l| l.starts_with(item))
+            .unwrap()
+            .to_string()
+    };
+    let gpus = doctor(&s, "gpus");
+    assert!(
+        gpus.ends_with("usage not ok: 1 of 1 (1 unsupported: not supported)"),
+        "{gpus}"
+    );
+    let list = s.filesystems.value.as_mut().unwrap();
+    for f in list.iter_mut() {
+        f.mount = "/SENTINEL_SECRET".into();
+    }
+    let mut denied = list[0].clone();
+    denied.usage = Observed::unavailable("statvfs", reason::PERMISSION);
+    list.extend([denied.clone(), denied]);
+    let fs = doctor(&s, "filesystems");
+    assert!(
+        fs.contains("capacity not ok: 3 of 4 (")
+            && fs.contains("2 unavailable: permission denied")
+            && fs.contains("1 unsupported: remote filesystem"),
+        "{fs}"
+    );
+    // すべて取れていれば何も足さない
+    s.filesystems.value.as_mut().unwrap().truncate(1);
+    assert!(!doctor(&s, "filesystems").contains("not ok"));
+}
