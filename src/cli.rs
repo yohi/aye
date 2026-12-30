@@ -1,0 +1,418 @@
+use crate::{
+    collect::{
+        agents::{Agent, AgentKind, AgentList, Project},
+        ollama::{LoadedModel, Placement},
+    },
+    model::{Observed, Status},
+    store::{Config, Snapshot, Store},
+    view::{
+        Row, agent_count, agent_rows, alert_line, clean, fit_head, fmt_bytes, fmt_duration,
+        no_agents_message, short,
+    },
+};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal, Write},
+    process::ExitCode,
+    time::Duration,
+};
+use unicode_width::UnicodeWidthStr;
+
+/// CPU使用率の差分を待たせないための、CLIだけの短い間隔
+const CLI_FAST: Duration = Duration::from_millis(500);
+const CLI_READY_TIMEOUT: Duration = Duration::from_secs(3);
+const NO_TERMINAL: &str = "aye: the TUI needs a terminal; try 'aye status'";
+
+#[derive(Parser)]
+#[command(name = "aye", about = "Monitor local resources and AI agents")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// Open the terminal UI (default)
+    Tui,
+    /// Show an overview
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List AI agents
+    Agents {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List loaded models
+    Llms {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show whether each source can be read, and why not
+    Doctor,
+}
+
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let command = match Cli::try_parse_from(args) {
+        Ok(cli) => cli.command.unwrap_or(Command::Tui),
+        Err(e) => {
+            // 書き込み先が閉じていても、clapの終了コードは変えない
+            let _ = e.print();
+            return u8::try_from(e.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from);
+        }
+    };
+    if command == Command::Tui {
+        if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+            let _ = writeln!(io::stderr(), "{NO_TERMINAL}");
+        }
+        // TUIはまだつないでいない
+        return ExitCode::FAILURE;
+    }
+    silence_collector_panics();
+    let mut config = Config::from_env();
+    config.fast = CLI_FAST;
+    let store = Store::start(config);
+    store.wait_ready(CLI_READY_TIMEOUT);
+    emit(&render(command, &store.snapshot()))
+}
+
+fn emit(out: &str) -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{out}").and_then(|()| stdout.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+/// TuiはこのAPIの対象外
+pub fn render(cmd: Command, s: &Snapshot) -> String {
+    match cmd {
+        Command::Tui => String::new(),
+        Command::Status { json: true } => json!(s).to_string(),
+        Command::Status { json: false } => status_text(s),
+        Command::Agents { json: true } => json!({
+            "schema_version": s.schema_version,
+            "taken_at_ms": s.taken_at_ms,
+            "agents": s.agents,
+            "container_names": s.container_names,
+        })
+        .to_string(),
+        Command::Agents { json: false } => agents_text(s),
+        Command::Llms { json: true } => json!({
+            "schema_version": s.schema_version,
+            "taken_at_ms": s.taken_at_ms,
+            "ollama": s.ollama,
+            "cloud_llm": s.cloud_llm,
+        })
+        .to_string(),
+        Command::Llms { json: false } => llms_text(s),
+        Command::Doctor => doctor_text(s),
+    }
+}
+
+fn status_text(s: &Snapshot) -> String {
+    let mut lines = vec![
+        format!(
+            "Host: {}",
+            short(&s.host, |h| format!(
+                "{}  {}  kernel {}",
+                clean(&h.hostname),
+                clean(&h.os),
+                clean(&h.kernel)
+            ))
+        ),
+        format!(
+            "Uptime: {}",
+            short(&s.uptime_secs, |secs| fmt_duration(*secs as u64))
+        ),
+        format!("CPU: {}", short(&s.cpu_percent, percent)),
+        format!(
+            "Memory: {}",
+            short(&s.memory, |m| format!(
+                "{}/{}  Swap: {}/{}",
+                fmt_bytes(m.used),
+                fmt_bytes(m.total),
+                fmt_bytes(m.swap_used),
+                fmt_bytes(m.swap_total)
+            ))
+        ),
+        format!(
+            "Load: {}",
+            short(&s.load, |[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"))
+        ),
+    ];
+    match &s.filesystems.value {
+        Some(list) => lines.extend(list.iter().map(|f| {
+            let usage = short(&f.usage, |u| {
+                format!(
+                    "{:.0}% ({}/{})",
+                    u.percent,
+                    fmt_bytes(u.used),
+                    fmt_bytes(u.total)
+                )
+            });
+            format!("Disk {}: {usage}", clean(&f.mount))
+        })),
+        None => lines.push(format!(
+            "Disk: {}",
+            short(&s.filesystems, |_| String::new())
+        )),
+    }
+    match &s.gpus.value {
+        Some(list) => lines.extend(list.iter().map(|g| {
+            let usage = short(&g.usage_percent, percent);
+            format!("GPU {}: {usage}", clean(&g.name))
+        })),
+        None => lines.push(format!("GPU: {}", short(&s.gpus, |_| String::new()))),
+    }
+    lines.push(format!("Agents: {}", short(&s.agents, agent_count)));
+    lines.push(format!(
+        "LLMs: {}",
+        short(&s.ollama, |models| models.len().to_string())
+    ));
+    lines.extend(alert_line(&s.alerts));
+    lines.join("\n")
+}
+
+fn agents_text(s: &Snapshot) -> String {
+    let mut lines = vec![format!("Agents: {}", short(&s.agents, agent_count))];
+    if let Some(list) = &s.agents.value {
+        match no_agents_message(list) {
+            Some(message) => lines.push(message),
+            None => lines.extend(agent_table(s)),
+        }
+    }
+    lines.push(format!(
+        "Zombies: {}",
+        short(&s.agents, |list| list.zombies.to_string())
+    ));
+    lines.push("RSS may include shared memory".to_string());
+    lines.join("\n")
+}
+
+/// 名前の列は一番長い名前に合わせる。上限を超える名前だけを省く
+const NAME_WIDTH: std::ops::RangeInclusive<usize> = 16..=48;
+
+fn agent_table(s: &Snapshot) -> Vec<String> {
+    let rows = agent_rows(s);
+    let longest = rows.iter().filter_map(|row| match row {
+        Row::Agent(_) => None,
+        Row::Container { label, .. } => Some(clean(label).width()),
+    });
+    let width = longest
+        .max()
+        .unwrap_or_default()
+        .clamp(*NAME_WIDTH.start(), *NAME_WIDTH.end());
+    let line = |cells: [&str; 7]| table_line(width, cells);
+    let mut lines = vec![line([
+        "NAME", "PID", "PPID", "CPU", "RSS", "ELAPSED", "PROJECT",
+    ])];
+    for row in rows {
+        match row {
+            Row::Agent(a) => lines.push(line(agent_cells(a, "").each_ref().map(String::as_str))),
+            Row::Container {
+                label,
+                agents,
+                cpu,
+                rss,
+                ..
+            } => {
+                let plural = if agents.len() == 1 { "" } else { "s" };
+                lines.push(line([
+                    &label,
+                    &format!("{} agent{plural}", agents.len()),
+                    "",
+                    &short(&cpu, percent),
+                    &short(&rss, |n| fmt_bytes(*n)),
+                    "",
+                    "",
+                ]));
+                lines.extend(
+                    agents
+                        .iter()
+                        .map(|a| line(agent_cells(a, "  ").each_ref().map(String::as_str))),
+                );
+            }
+        }
+    }
+    lines
+}
+
+/// indentが空でなければコンテナの内訳
+fn agent_cells(a: &Agent, indent: &str) -> [String; 7] {
+    let mut project = short(&a.project, project_name);
+    if !indent.is_empty() {
+        project = format!("in container: {project}");
+    }
+    [
+        format!("{indent}{}", a.kind.name()),
+        a.pid.to_string(),
+        a.ppid.to_string(),
+        short(&a.cpu_percent, percent),
+        short(&a.rss_bytes, |n| fmt_bytes(*n)),
+        short(&a.elapsed_secs, |n| fmt_duration(*n)),
+        project,
+    ]
+}
+
+fn table_line(name_width: usize, cells: [&str; 7]) -> String {
+    let [name, pid, ppid, cpu, rss, elapsed, project] = cells;
+    let name = fit_head(name, name_width);
+    let line = format!("{name} {pid:>9} {ppid:>7} {cpu:>5} {rss:>6} {elapsed:>7}  {project}");
+    line.trim_end().to_string()
+}
+
+fn project_name(project: &Project) -> String {
+    match project {
+        Project::Repo(name) | Project::Dir(name) => clean(name),
+        Project::Home => "~".to_string(),
+        Project::Deleted => "(deleted)".to_string(),
+    }
+}
+
+fn llms_text(s: &Snapshot) -> String {
+    let mut lines = Vec::new();
+    match &s.ollama.value {
+        Some(models) => {
+            lines.push(format!(
+                "Local (ollama): {}",
+                short(&s.ollama, |m| m.len().to_string())
+            ));
+            if models.is_empty() {
+                lines.push("  no loaded models".to_string());
+            }
+            lines.extend(models.iter().map(|m| model_line(m, s.ollama.status)));
+        }
+        None => lines.push(format!("Local (ollama): {}", missing(&s.ollama))),
+    }
+    lines.push(format!("Cloud: {}", missing(&s.cloud_llm)));
+    lines.join("\n")
+}
+
+fn model_line(m: &LoadedModel, outer: Status) -> String {
+    let loaded = if outer == Status::Stale {
+        "loaded~"
+    } else {
+        "loaded"
+    };
+    format!(
+        "  {}  {loaded}  quant {}  ctx {}  size {}  vram {}  {}  activity Unknown",
+        clean(&m.name),
+        short(&m.quantization, |q| clean(q)),
+        short(&m.context_length, u64::to_string),
+        short(&m.size_bytes, |n| fmt_bytes(*n)),
+        short(&m.vram_bytes, |n| fmt_bytes(*n)),
+        short(&m.placement, |p| match p {
+            Placement::Cpu => "CPU".to_string(),
+            Placement::Gpu => "GPU".to_string(),
+            Placement::Mixed { gpu_percent } => format!("CPU/GPU {gpu_percent}% GPU"),
+        }),
+    )
+}
+
+/// 値の無い観測を、固定の語句と理由で表す
+fn missing<T>(o: &Observed<T>) -> String {
+    let status = status_name(o.status);
+    match o.reason {
+        Some(reason) => format!("{status} ({reason})"),
+        None => status.to_string(),
+    }
+}
+
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Ok => "ok",
+        Status::Pending => "pending",
+        Status::Stale => "stale",
+        Status::Unavailable => "unavailable",
+        Status::Unsupported => "unsupported",
+        Status::Unknown => "unknown",
+    }
+}
+
+/// 値や接続先は出さず、項目名、状態、取得元、固定の理由だけを並べる
+fn doctor_text(s: &Snapshot) -> String {
+    [
+        doctor_line("host", &s.host),
+        doctor_line("uptime_secs", &s.uptime_secs),
+        doctor_line("cpu_percent", &s.cpu_percent),
+        doctor_line("memory", &s.memory),
+        doctor_line("load", &s.load),
+        doctor_line("filesystems", &s.filesystems),
+        doctor_line("gpus", &s.gpus),
+        doctor_line("agents", &s.agents) + &agents_note(s.agents.value.as_ref()),
+        doctor_line("container_names", &s.container_names),
+        doctor_line("ollama", &s.ollama),
+        doctor_line("cloud_llm", &s.cloud_llm),
+    ]
+    .join("\n")
+}
+
+fn doctor_line<T>(item: &str, o: &Observed<T>) -> String {
+    let status = status_name(o.status);
+    let reason = o.reason.unwrap_or("-");
+    format!("{item:<16} {status:<12} {:<10} {reason}", o.source)
+}
+
+fn agents_note(list: Option<&AgentList>) -> String {
+    let partial = list
+        .filter(|l| !l.is_complete())
+        .map(|l| format!("  partial (unreadable: {})", l.unreadable))
+        .unwrap_or_default();
+    let supported = [
+        AgentKind::Opencode,
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Antigravity,
+    ]
+    .map(AgentKind::name)
+    .join(", ");
+    format!("{partial}  supported: {supported}")
+}
+
+fn percent(value: &f64) -> String {
+    format!("{value:.0}%")
+}
+
+/// メインスレッド以外のpanicは何も出さない。例外の詳細を画面に出さないため
+fn silence_collector_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            default(info);
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process;
+
+    const CHILD: &str = "AYE_TEST_PANIC_CHILD";
+
+    #[test]
+    fn collector_panics_print_nothing() {
+        if std::env::var_os(CHILD).is_some() {
+            silence_collector_panics();
+            let thread = std::thread::spawn(|| panic!("SENTINEL_SECRET"));
+            assert!(thread.join().is_err());
+            return;
+        }
+        let o = process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::collector_panics_print_nothing",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && err.is_empty(), "{err}");
+    }
+}
