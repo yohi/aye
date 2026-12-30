@@ -70,9 +70,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         let _ = writeln!(io::stderr(), "{NO_TERMINAL}");
         return ExitCode::FAILURE;
     }
-    // TUIのフックは、これを引き継いで重ねる
     silence_collector_panics();
     if command == Command::Tui {
+        // 上のフックに重ねる。収集スレッドを始める前に済ませる
+        tui::install_panic_hook();
         return match tui::run(Store::start(Config::from_env())) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => {

@@ -11,11 +11,13 @@ use crate::{
 use app::{Action, App, Screen};
 use chrono::{DateTime, Local};
 use ratatui::{
-    DefaultTerminal, Frame,
+    DefaultTerminal, Frame, Terminal,
+    backend::CrosstermBackend,
     crossterm::{
         cursor::Show,
         event::{self, Event},
         execute,
+        terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     },
     layout::{Constraint, Layout},
     widgets::Paragraph,
@@ -26,11 +28,14 @@ use rustix::{
 };
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::{
-    io,
-    panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind, resume_unwind, set_hook, take_hook},
+    cell::Cell,
+    io, iter,
+    mem::ManuallyDrop,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind, set_hook, take_hook},
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, sync_channel},
     },
     time::Duration,
 };
@@ -40,6 +45,7 @@ const MIN_WIDTH: u16 = 24;
 const MIN_HEIGHT: u16 = 6;
 const CLOCK_WIDTH: u16 = 8;
 const MAX_WAIT_MS: u64 = 250;
+const MAX_QUEUED: usize = 64;
 
 /// clockは表示用のHH:MM:SS、nowは推移の右端
 pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp, clock: &str) {
@@ -77,34 +83,56 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
     }
 }
 
-type PanicHook = dyn Fn(&PanicHookInfo<'_>) + Send + Sync;
+thread_local! {
+    /// このスレッドが端末を使っている
+    static OWNS_TERMINAL: Cell<bool> = const { Cell::new(false) };
+}
+/// どれかのスレッドが端末を使っている
+static TERMINAL_IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// 端末を使っているスレッドのpanicは復元してから従来のフックに渡し、その間の他スレッドのpanicは捨てる。
+/// フックの差し替え中は既定の表示に戻る隙間ができるため、他のスレッドを始める前に一度だけ設定し、以後は外さない
+pub(crate) fn install_panic_hook() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let previous = take_hook();
+        set_hook(Box::new(move |info| {
+            if OWNS_TERMINAL.get() {
+                restore();
+                previous(info);
+            } else if !TERMINAL_IN_USE.load(Ordering::SeqCst) {
+                previous(info);
+            }
+        }));
+    });
+}
 
 /// どの経路で抜けても端末を復元する
 pub fn with_terminal<R>(f: impl FnOnce(&mut DefaultTerminal) -> io::Result<R>) -> io::Result<R> {
-    let previous: Arc<PanicHook> = Arc::from(take_hook());
-    let terminal = ratatui::try_init();
-    // ratatuiのフックは、どのスレッドのpanicでも端末を復元してしまうので置き換える
-    let (owner, hook) = (std::thread::current().id(), previous.clone());
-    set_hook(Box::new(move |info| {
-        if std::thread::current().id() == owner {
-            restore();
-            hook(info);
-        }
+    install_panic_hook();
+    TERMINAL_IN_USE.store(true, Ordering::SeqCst);
+    OWNS_TERMINAL.set(true);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // ratatui::init()は、全スレッドで端末を復元するフックを入れるため使わない
+        enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        // TerminalのDropは、端末が閉じているとエラーを表示しようとする。復元はrestoreで行う
+        let mut terminal = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(io::stdout()))?);
+        f(&mut terminal)
     }));
-    let result = catch_unwind(AssertUnwindSafe(|| f(&mut terminal?)));
     // panicしたときはフックが復元済み。二度行うと、表示したpanicの上にカーソルが戻る
     if result.is_ok() {
         restore();
     }
-    // panicの処理中はフックを変えられないため、受け止めてから戻す
-    set_hook(Box::new(move |info| previous(info)));
+    OWNS_TERMINAL.set(false);
+    TERMINAL_IN_USE.store(false, Ordering::SeqCst);
     result.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
-/// 端末が既に閉じていることもあるため、失敗は無視する
+/// 端末が既に閉じていることもあるため、失敗は無視して残りも試みる
 fn restore() {
-    let _ = ratatui::try_restore();
-    let _ = execute!(io::stdout(), Show);
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
 }
 
 pub fn run(store: Arc<Store>) -> io::Result<()> {
@@ -113,10 +141,11 @@ pub fn run(store: Arc<Store>) -> io::Result<()> {
         signal_hook::flag::register(signal, stop.clone())?;
     }
     with_terminal(|terminal| {
+        let input = read_input()?;
         let mut app = App::default();
         // 最後に描いた時刻(秒)。Noneなら描き直す
         let mut drawn = None;
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && !terminal_closed()? {
             let now = store.now();
             let second = now.unix_ms / 1_000;
             if drawn != Some(second) {
@@ -127,37 +156,56 @@ pub fn run(store: Arc<Store>) -> io::Result<()> {
                 drawn = Some(second);
             }
             let next_second = 1_000 - now.unix_ms % 1_000;
-            if !wait_input(next_second.min(MAX_WAIT_MS))? || stop.load(Ordering::Relaxed) {
-                break;
-            }
-            while event::poll(Duration::ZERO)? {
-                if let Event::Key(key) = event::read()?
+            let first =
+                match input.recv_timeout(Duration::from_millis(next_second.min(MAX_WAIT_MS))) {
+                    Ok(event) => event,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                };
+            // 続けて届いた分は、描画1回にまとめる
+            for event in iter::once(first).chain(input.try_iter().take(MAX_QUEUED)) {
+                if let Event::Key(key) = event?
                     && app.on_key(key, &store.snapshot()) == Action::Quit
                 {
                     return Ok(());
                 }
-                drawn = None;
             }
+            drawn = None;
         }
         Ok(())
     })
 }
 
-/// 入力、シグナル、期限のどれかを待つ。端末が閉じていればfalse。
-/// crosstermは閉じた端末を読むと期限を過ぎても戻らないため、先にここで確かめる
-fn wait_input(timeout_ms: u64) -> io::Result<bool> {
+/// 入力を別スレッドで読む。crosstermは、入力が途中で切れると続きが届くまで、
+/// 端末が閉じるといつまでも戻らないため。終了時にこのスレッドは待たない
+fn read_input() -> io::Result<Receiver<io::Result<Event>>> {
+    let (sender, receiver) = sync_channel(MAX_QUEUED);
+    std::thread::Builder::new()
+        .name("aye-input".into())
+        .spawn(move || {
+            loop {
+                let event = event::read();
+                let failed = event.is_err();
+                if sender.send(event).is_err() || failed {
+                    return;
+                }
+            }
+        })?;
+    Ok(receiver)
+}
+
+/// 待たずに確かめる。入力の有無は見ない
+fn terminal_closed() -> io::Result<bool> {
     let stdin = io::stdin();
-    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-    let timeout = Timespec {
-        tv_sec: 0,
-        tv_nsec: timeout_ms as i64 * 1_000_000,
-    };
-    match poll(&mut fds, Some(&timeout)) {
+    let mut fds = [PollFd::new(&stdin, PollFlags::empty())];
+    match poll(&mut fds, Some(&Timespec::default())) {
         Ok(_) => {
             let closed = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
-            Ok(!fds[0].revents().intersects(closed))
+            Ok(fds[0].revents().intersects(closed))
         }
-        Err(Errno::INTR) => Ok(true),
+        Err(Errno::INTR) => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
