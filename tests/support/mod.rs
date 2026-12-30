@@ -1,10 +1,23 @@
 #![allow(dead_code)]
-use aye::{clock::*, collect::Roots};
+use aye::{
+    clock::*,
+    collect::{Roots, http::Endpoint},
+};
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    io::{Read, Write},
+    net::TcpListener,
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixListener,
+    },
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
 };
 
 pub const MOUNTS: &str = "1 0 8:1 / / rw - ext4 /dev/a rw\n2 1 0:5 / /proc rw - proc proc rw\n";
@@ -126,4 +139,121 @@ impl FakeRoot {
         self.link(&format!("{d}/cwd"), &p.cwd);
         self.link(&format!("{d}/ns/mnt"), p.ns);
     }
+}
+
+#[derive(Clone)]
+pub enum Reply {
+    Bytes(Vec<u8>),
+    Drip(Vec<u8>, Duration),
+    Silent,
+}
+pub fn ok_json(body: &str) -> Reply {
+    Reply::Bytes(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes(),
+    )
+}
+pub struct Server {
+    pub endpoint: Endpoint,
+    stop: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<String>>>,
+    thread: Option<JoinHandle<()>>,
+}
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+impl Server {
+    pub fn tcp(reply: Reply) -> Self {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let ep = Endpoint::Tcp(l.local_addr().unwrap());
+        Self::start(ep, reply, move || {
+            let (s, _) = l.accept().ok()?;
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            Some(Box::new(s))
+        })
+    }
+    pub fn unix(path: PathBuf, reply: Reply) -> Self {
+        let l = UnixListener::bind(&path).unwrap();
+        l.set_nonblocking(true).unwrap();
+        Self::start(Endpoint::Unix(path), reply, move || {
+            let (s, _) = l.accept().ok()?;
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            Some(Box::new(s))
+        })
+    }
+    fn start(
+        endpoint: Endpoint,
+        reply: Reply,
+        accept: impl Fn() -> Option<Box<dyn Stream>> + Send + 'static,
+    ) -> Self {
+        let (stop, seen) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(vec![])),
+        );
+        let (st, se) = (stop.clone(), seen.clone());
+        let thread = std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                let Some(mut s) = accept() else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let (mut req, mut b) = (vec![], [0u8; 1024]);
+                while !req.ends_with(b"\r\n\r\n") {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => req.extend(&b[..n]),
+                        _ => break,
+                    }
+                }
+                se.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req).into_owned());
+                match &reply {
+                    Reply::Bytes(r) => {
+                        let _ = s.write_all(r);
+                    }
+                    Reply::Drip(r, every) => {
+                        for x in r {
+                            if st.load(Ordering::Relaxed) || s.write_all(&[*x]).is_err() {
+                                break;
+                            }
+                            std::thread::sleep(*every);
+                        }
+                    }
+                    Reply::Silent => {
+                        while !st.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            endpoint,
+            stop,
+            seen,
+            thread: Some(thread),
+        }
+    }
+    pub fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+pub fn closed_port() -> Endpoint {
+    Endpoint::Tcp(
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap(),
+    )
 }

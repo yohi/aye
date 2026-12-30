@@ -1,5 +1,8 @@
 pub mod agents;
+pub mod docker;
 pub mod gpu;
+pub mod http;
+pub mod ollama;
 pub mod resources;
 pub mod storage;
 
