@@ -194,6 +194,9 @@ pub fn read_filesystems(
             fs_type: m.fs_type.clone(),
             usage: if m.kind == MountKind::Local && t.is_safe(&m.path) {
                 Observed::from_result(measure(&m.path), SOURCE, now)
+            } else if m.kind == MountKind::Local {
+                // リモートとは限らない。automountの下のローカルディスクなど
+                Observed::unsupported(SOURCE, reason::UNVERIFIED)
             } else {
                 Observed::unsupported(SOURCE, reason::REMOTE)
             },

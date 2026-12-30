@@ -352,3 +352,31 @@ fn secrets_never_reach_the_model() {
     assert_eq!(l.agents.len(), 1);
     assert!(!format!("{l:?}{}", serde_json::to_string(&l).unwrap()).contains("SENTINEL_SECRET"));
 }
+
+#[test]
+fn shebang_launcher_named_like_the_agent_is_not_counted_twice() {
+    let f = FakeRoot::new();
+    f.proc(ProcSpec {
+        pid: 10,
+        comm: "codex",
+        exe: "/b/node",
+        cmdline: "node\0/a/bin/codex\0",
+        ..Default::default()
+    });
+    f.proc(ProcSpec {
+        pid: 11,
+        ppid: 10,
+        comm: "codex",
+        exe: "/b/codex",
+        ..Default::default()
+    });
+    // 本体の子が無ければ、起動用でも数える
+    f.proc(ProcSpec {
+        pid: 20,
+        comm: "codex",
+        exe: "/b/node",
+        cmdline: "node\0/a/bin/codex\0",
+        ..Default::default()
+    });
+    assert_eq!(pids(&scan(&f)), [11, 20]);
+}

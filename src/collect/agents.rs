@@ -255,6 +255,7 @@ struct Candidate {
     dir: PathBuf,
     pid: u32,
     kind: AgentKind,
+    /// nodeなどの実行環境で動いている
     by_script: bool,
     stat: Stat,
 }
@@ -316,20 +317,17 @@ fn inspect(dir: &Path, pid: u32) -> Seen {
         // 更新で置き換えられた実行ファイルも同じ名前として扱う
         n.strip_suffix(DELETED).unwrap_or(n)
     });
-    let mut by_script = false;
+    // shebangで起動したスクリプトは、commがAgentの名前のまま実行環境で動くことがある
+    let by_script = match exe_name {
+        Some(name) => RUNTIMES.iter().any(|r| r.as_bytes() == name),
+        None => RUNTIME_COMMS.contains(&stat.comm.as_str()),
+    };
     let mut kind = by_comm.or_else(|| exe_name.and_then(native_kind));
-    if kind.is_none() {
-        let runtime = match exe_name {
-            Some(name) => RUNTIMES.iter().any(|r| r.as_bytes() == name),
-            None => RUNTIME_COMMS.contains(&stat.comm.as_str()),
-        };
-        if runtime {
-            match std::fs::read(dir.join("cmdline")) {
-                Ok(bytes) if !bytes.is_empty() => kind = script_kind(&bytes),
-                Err(e) if vanished(&e) => return Seen::Other,
-                _ => return Seen::Unreadable,
-            }
-            by_script = true;
+    if kind.is_none() && by_script {
+        match std::fs::read(dir.join("cmdline")) {
+            Ok(bytes) if !bytes.is_empty() => kind = script_kind(&bytes),
+            Err(e) if vanished(&e) => return Seen::Other,
+            _ => return Seen::Unreadable,
         }
     }
     match kind {

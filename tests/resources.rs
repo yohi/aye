@@ -288,3 +288,34 @@ fn links_and_capacity_are_read_from_the_real_filesystem() {
         Failure::Definite(reason::NOT_FOUND)
     );
 }
+
+#[test]
+fn local_disk_below_an_automount_is_unverified_not_remote() {
+    let f = FakeRoot::new();
+    f.write(
+        "proc/self/mountinfo",
+        "\
+1 0 8:1 / / rw - ext4 /dev/a rw
+2 1 0:10 / /auto rw - autofs systemd-1 rw
+3 2 8:2 / /auto/usb rw - ext4 /dev/b rw
+4 2 0:11 / /auto/nas rw - nfs4 h:/e rw
+",
+    );
+    let t = MountTable::read(&f.roots()).unwrap();
+    let fs = read_filesystems(&t, at(0), &|p: &Path| {
+        assert_eq!(p, Path::new("/"));
+        Err(Failure::Definite(reason::IO))
+    });
+    let got: Vec<_> = fs
+        .iter()
+        .map(|f| (f.mount.as_str(), f.usage.reason))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("/", Some(reason::IO)),
+            ("/auto/usb", Some(reason::UNVERIFIED)),
+            ("/auto/nas", Some(reason::REMOTE)),
+        ]
+    );
+}
