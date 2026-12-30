@@ -1,7 +1,13 @@
 #![allow(dead_code)]
 use aye::{
+    alerts::Alert,
     clock::*,
-    collect::{Roots, http::Endpoint},
+    collect::{
+        Roots, agents::*, docker::DockerSource, gpu::Gpu, http::Endpoint, ollama::*, resources::*,
+        storage::*,
+    },
+    model::*,
+    store::*,
 };
 use std::{
     fs,
@@ -256,4 +262,175 @@ pub fn closed_port() -> Endpoint {
             .local_addr()
             .unwrap(),
     )
+}
+
+pub fn agent(pid: u32, kind: AgentKind, cpu: Option<f64>, rss_mib: u64, project: Project) -> Agent {
+    let t = at(0);
+    Agent {
+        kind,
+        pid,
+        ppid: 7,
+        start_ticks: 1,
+        cpu_percent: cpu.map_or(Observed::pending("proc"), |c| Observed::ok(c, "proc", t)),
+        rss_bytes: Observed::ok(rss_mib << 20, "proc", t),
+        elapsed_secs: Observed::ok(3_700, "proc", t),
+        project: Observed::ok(project, "proc", t),
+        container_id: None,
+        activity: Observed::unknown("proc", reason::NOT_OBSERVABLE),
+    }
+}
+/// 30 Agent(ホスト28、コンテナlab-gに2)、ゾンビ18、行数29
+pub fn snapshot() -> Snapshot {
+    let t = at(0);
+    let id = "a".repeat(64);
+    let mut agents = vec![
+        agent(
+            1234567,
+            AgentKind::Opencode,
+            Some(100.0),
+            1126,
+            Project::Deleted,
+        ),
+        agent(
+            2000,
+            AgentKind::Claude,
+            Some(6.0),
+            229,
+            Project::Repo("my-app".into()),
+        ),
+    ];
+    for pid in [2101, 2102] {
+        let mut a = agent(
+            pid,
+            AgentKind::Opencode,
+            Some(0.5),
+            115,
+            Project::Dir("work".into()),
+        );
+        a.container_id = Some(id.clone());
+        agents.push(a);
+    }
+    agents.extend((1..=26).map(|n| {
+        agent(
+            3000 + n,
+            AgentKind::Opencode,
+            Some(0.0),
+            10,
+            Project::Dir(format!("p{n}")),
+        )
+    }));
+    let mut s = Snapshot::empty(t);
+    s.host = Observed::ok(
+        Host {
+            os: "Test OS".into(),
+            kernel: "7.0".into(),
+            hostname: "box".into(),
+            cpu_model: "Test CPU".into(),
+            cpu_count: 24,
+        },
+        "proc",
+        t,
+    );
+    s.uptime_secs = Observed::ok(90_000.0, "proc", t);
+    s.cpu_percent = Observed::ok(12.0, "proc", t);
+    s.memory = Observed::ok(
+        Memory {
+            total: 60 << 30,
+            used: 35 << 30,
+            swap_total: 8 << 30,
+            swap_used: 1 << 30,
+        },
+        "proc",
+        t,
+    );
+    s.load = Observed::ok([1.92, 2.1, 1.88], "proc", t);
+    s.filesystems = Observed::ok(
+        vec![
+            Filesystem {
+                mount: "/".into(),
+                fs_type: "ext4".into(),
+                usage: Observed::ok(
+                    DiskUsage {
+                        total: 100 << 30,
+                        used: 41 << 30,
+                        percent: 41.0,
+                    },
+                    "statvfs",
+                    t,
+                ),
+            },
+            Filesystem {
+                mount: "/nas".into(),
+                fs_type: "nfs4".into(),
+                usage: Observed::unsupported("mountinfo", reason::REMOTE),
+            },
+        ],
+        "mountinfo",
+        t,
+    );
+    s.gpus = Observed::ok(
+        vec![Gpu {
+            name: "Intel (i915)".into(),
+            usage_percent: Observed::unsupported("sysfs", reason::NOT_SUPPORTED),
+        }],
+        "sysfs",
+        t,
+    );
+    s.agents = Observed::ok(
+        AgentList {
+            agents,
+            zombies: 18,
+            ..Default::default()
+        },
+        "proc",
+        t,
+    );
+    s.container_names = Observed::ok([(id, "lab-g".to_string())].into(), "docker", t);
+    s.ollama = Observed::ok(
+        vec![LoadedModel {
+            name: "bge-m3".into(),
+            quantization: Observed::ok("F16".into(), "ollama", t),
+            context_length: Observed::ok(4096, "ollama", t),
+            size_bytes: Observed::ok(1 << 30, "ollama", t),
+            vram_bytes: Observed::ok(0, "ollama", t),
+            placement: Observed::ok(Placement::Cpu, "ollama", t),
+            activity: Observed::unknown("ollama", reason::NOT_OBSERVABLE),
+        }],
+        "ollama",
+        t,
+    );
+    s.alerts = vec![Alert {
+        kind: AgentKind::Opencode,
+        pid: 1234567,
+        sustained_cpu: Some(100.0),
+        cwd_deleted: true,
+    }];
+    s
+}
+pub fn config(f: &FakeRoot, ollama: Endpoint) -> Config {
+    f.write(
+        "proc/meminfo",
+        "MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+    );
+    Config {
+        roots: f.roots(),
+        ollama,
+        docker: DockerSource {
+            docker_host: Some(format!("unix://{}", f.path("home/d.sock").display())),
+            runtime_dir: None,
+        },
+        fast: Duration::from_millis(20),
+        slow: Duration::from_millis(50),
+        http_timeout: Duration::from_millis(200),
+        clock: Arc::new(SystemClock),
+    }
+}
+pub fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out: {what}");
 }

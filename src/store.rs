@@ -1,0 +1,444 @@
+use crate::{
+    alerts::{Alert, CpuWatch},
+    clock::{Clock, Stamp, SystemClock},
+    collect::{
+        Roots,
+        agents::{AgentList, AgentScanner},
+        docker::{DockerSource, docker_endpoint, read_container_names},
+        gpu::{Gpu, read_gpus},
+        http::{Deadline, Endpoint},
+        ollama::{LoadedModel, ollama_endpoint, read_loaded_models},
+        resources::{
+            CpuMeter, Host, Memory, read_cpu_times, read_host, read_load, read_memory, read_uptime,
+        },
+        storage::{Filesystem, MountTable, probe_link, read_filesystems, statvfs},
+    },
+    history::History,
+    model::{Failure, MAX_GAP_MS, Observed, Status, reason},
+};
+use serde::Serialize;
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
+};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Snapshot {
+    pub schema_version: u32,
+    pub taken_at_ms: u64,
+    pub host: Observed<Host>,
+    pub uptime_secs: Observed<f64>,
+    pub cpu_percent: Observed<f64>,
+    pub memory: Observed<Memory>,
+    pub load: Observed<[f64; 3]>,
+    pub filesystems: Observed<Vec<Filesystem>>,
+    pub gpus: Observed<Vec<Gpu>>,
+    pub agents: Observed<AgentList>,
+    pub container_names: Observed<BTreeMap<String, String>>,
+    pub ollama: Observed<Vec<LoadedModel>>,
+    /// 常にUnsupported
+    pub cloud_llm: Observed<String>,
+    pub alerts: Vec<Alert>,
+}
+
+impl Snapshot {
+    /// schema_versionは1。cloud_llm以外はPending
+    pub fn empty(now: Stamp) -> Self {
+        Self {
+            schema_version: 1,
+            taken_at_ms: now.unix_ms,
+            host: Observed::pending("proc"),
+            uptime_secs: Observed::pending("proc"),
+            cpu_percent: Observed::pending("proc"),
+            memory: Observed::pending("proc"),
+            load: Observed::pending("proc"),
+            filesystems: Observed::pending("mountinfo"),
+            gpus: Observed::pending("sysfs"),
+            agents: Observed::pending("proc"),
+            container_names: Observed::pending("docker"),
+            ollama: Observed::pending("ollama"),
+            cloud_llm: Observed::unsupported("cloud", reason::NOT_SUPPORTED),
+            alerts: Vec::new(),
+        }
+    }
+
+    /// 各値にagedを適用し、外側がStaleなら内側のOkもStaleにする。失効した警告も消す
+    pub fn aged(&self, now: Stamp, fast_ms: u64, slow_ms: u64) -> Self {
+        let agents = aged_with(&self.agents, now, fast_ms, |list, why| {
+            for a in &mut list.agents {
+                mark_stale(&mut a.cpu_percent, why);
+                mark_stale(&mut a.rss_bytes, why);
+                mark_stale(&mut a.elapsed_secs, why);
+                mark_stale(&mut a.project, why);
+                mark_stale(&mut a.activity, why);
+            }
+        });
+        let alerts_hold = agents.status == Status::Ok
+            && agents
+                .observed_boot_ms
+                .is_some_and(|at| now.boot_ms.saturating_sub(at) <= MAX_GAP_MS);
+        Self {
+            schema_version: self.schema_version,
+            taken_at_ms: now.unix_ms,
+            host: self.host.aged(now, fast_ms),
+            uptime_secs: self.uptime_secs.aged(now, fast_ms),
+            cpu_percent: self.cpu_percent.aged(now, fast_ms),
+            memory: self.memory.aged(now, fast_ms),
+            load: self.load.aged(now, fast_ms),
+            filesystems: aged_with(&self.filesystems, now, fast_ms, |list, why| {
+                for f in list {
+                    mark_stale(&mut f.usage, why);
+                }
+            }),
+            gpus: aged_with(&self.gpus, now, fast_ms, |list, why| {
+                for g in list {
+                    mark_stale(&mut g.usage_percent, why);
+                }
+            }),
+            agents,
+            container_names: self.container_names.aged(now, slow_ms),
+            ollama: aged_with(&self.ollama, now, slow_ms, |list, why| {
+                for m in list {
+                    mark_stale(&mut m.quantization, why);
+                    mark_stale(&mut m.context_length, why);
+                    mark_stale(&mut m.size_bytes, why);
+                    mark_stale(&mut m.vram_bytes, why);
+                    mark_stale(&mut m.placement, why);
+                    mark_stale(&mut m.activity, why);
+                }
+            }),
+            cloud_llm: self.cloud_llm.clone(),
+            alerts: if alerts_hold {
+                self.alerts.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+type Reason = Option<&'static str>;
+
+/// agedを適用し、Staleになったら内側の値にもmarkで伝える
+fn aged_with<T: Clone>(
+    outer: &Observed<T>,
+    now: Stamp,
+    interval_ms: u64,
+    mark: impl FnOnce(&mut T, Reason),
+) -> Observed<T> {
+    let mut aged = outer.aged(now, interval_ms);
+    if aged.status == Status::Stale
+        && let Some(value) = &mut aged.value
+    {
+        mark(value, aged.reason);
+    }
+    aged
+}
+
+fn mark_stale<T>(inner: &mut Observed<T>, why: Reason) {
+    if inner.status == Status::Ok {
+        inner.status = Status::Stale;
+        inner.reason = why;
+    }
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub roots: Roots,
+    pub docker: DockerSource,
+    pub ollama: Endpoint,
+    pub fast: Duration,
+    pub slow: Duration,
+    pub http_timeout: Duration,
+    pub clock: Arc<dyn Clock>,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        // 空の値は未設定とみなす。UTF-8でない値は、既定の接続先に置き換えず失敗させる
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        Self {
+            roots: Roots::system(),
+            docker: DockerSource {
+                docker_host: var("DOCKER_HOST"),
+                runtime_dir: var("XDG_RUNTIME_DIR"),
+            },
+            ollama: ollama_endpoint(var("OLLAMA_HOST").as_deref()),
+            fast: Duration::from_secs(2),
+            slow: Duration::from_secs(10),
+            http_timeout: Duration::from_secs(2),
+            clock: Arc::new(SystemClock),
+        }
+    }
+}
+
+const RESOURCES: &str = "resources";
+const STORAGE: &str = "storage";
+const AGENTS: &str = "agents";
+const DOCKER: &str = "docker";
+const OLLAMA: &str = "ollama";
+/// 最初の表示に必要な周期の数。CPU使用率は2回の計測で決まる
+const READY: [(&str, u32); 5] = [
+    (RESOURCES, 2),
+    (STORAGE, 1),
+    (AGENTS, 2),
+    (DOCKER, 1),
+    (OLLAMA, 1),
+];
+
+pub struct Store {
+    config: Config,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+struct State {
+    snapshot: Snapshot,
+    history: History,
+    cycles: BTreeMap<&'static str, u32>,
+}
+
+impl Store {
+    pub fn start(config: Config) -> Arc<Store> {
+        let store = Arc::new(Store {
+            state: Mutex::new(State {
+                snapshot: Snapshot::empty(config.clock.now()),
+                history: History::default(),
+                cycles: BTreeMap::new(),
+            }),
+            changed: Condvar::new(),
+            config,
+        });
+        let (fast, slow) = (store.config.fast, store.config.slow);
+        store.spawn(RESOURCES, fast, CpuMeter::default(), Collector::RESOURCES);
+        store.spawn(STORAGE, fast, (), Collector::STORAGE);
+        let scanner = AgentScanner::new(store.config.roots.clone());
+        let watch = CpuWatch::default();
+        store.spawn(AGENTS, fast, (scanner, watch), Collector::AGENTS);
+        store.spawn(DOCKER, slow, (), Collector::DOCKER);
+        store.spawn(OLLAMA, slow, (), Collector::OLLAMA);
+        store
+    }
+
+    pub fn now(&self) -> Stamp {
+        self.config.clock.now()
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let now = self.now();
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let (fast, slow) = (ms(self.config.fast), ms(self.config.slow));
+        self.lock().snapshot.aged(now, fast, slow)
+    }
+
+    pub fn history(&self) -> History {
+        self.lock().history.clone()
+    }
+
+    /// resourcesとagentsが2周、他が1周するか、期限が来るまで待つ
+    pub fn wait_ready(&self, timeout: Duration) {
+        let deadline = Deadline::new(&*self.config.clock, timeout);
+        let mut state = self.lock();
+        while READY
+            .iter()
+            .any(|(name, need)| state.cycles.get(name).is_none_or(|done| done < need))
+        {
+            let Ok(left) = deadline.remaining() else {
+                return;
+            };
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// 1つの収集元がpanicしても、他の値は読めるようにする
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn spawn<C: Send + 'static>(
+        self: &Arc<Self>,
+        name: &'static str,
+        interval: Duration,
+        context: C,
+        collector: Collector<C>,
+    ) {
+        let (store, config) = (Arc::downgrade(self), self.config.clone());
+        std::thread::Builder::new()
+            .name(format!("aye-{name}"))
+            .spawn(move || {
+                let context = RefCell::new(context);
+                while store.strong_count() > 0 {
+                    run_guarded(
+                        || {
+                            let mut context = context.borrow_mut();
+                            let update = (collector.collect)(&mut context, &config);
+                            publish(&store, update);
+                        },
+                        || {
+                            let mut context = context.borrow_mut();
+                            publish(&store, (collector.panicked)(&mut context));
+                        },
+                    );
+                    if let Some(store) = store.upgrade() {
+                        *store.lock().cycles.entry(name).or_default() += 1;
+                        store.changed.notify_all();
+                    }
+                    std::thread::sleep(interval);
+                }
+            })
+            .expect("failed to start a collector thread");
+    }
+}
+
+fn publish(store: &Weak<Store>, update: Update<'_>) {
+    if let Some(store) = store.upgrade() {
+        update(&mut store.lock());
+    }
+}
+
+/// 収集した結果の反映。これを呼ぶ間だけロックを持つ
+type Update<'a> = Box<dyn FnOnce(&mut State) + 'a>;
+
+/// Cは周期をまたいで持ち越す値
+struct Collector<C> {
+    collect: for<'a> fn(&'a mut C, &Config) -> Update<'a>,
+    /// collectがpanicしたときに、担当する値をすべて失敗にする
+    panicked: for<'a> fn(&'a mut C) -> Update<'a>,
+}
+
+/// 明確な失敗。値も時刻も残らない
+fn fail<T: Clone>(target: &mut Observed<T>) {
+    target.update(Err(Failure::Definite(reason::INTERNAL)), Stamp::default());
+}
+
+impl Collector<CpuMeter> {
+    const RESOURCES: Self = Self {
+        collect: |meter, config| {
+            let (roots, now) = (&config.roots, config.clock.now());
+            let cpu = read_cpu_times(roots).map(|times| meter.observe(times, now));
+            let memory = read_memory(roots);
+            let load = read_load(roots);
+            let uptime = read_uptime(roots);
+            let host = read_host(roots);
+            let gpus = read_gpus(roots, now);
+            Box::new(move |state| {
+                let (s, h) = (&mut state.snapshot, &mut state.history);
+                if let Ok(Some(percent)) = cpu {
+                    h.cpu.push(now.boot_ms, percent);
+                }
+                if let Ok(m) = &memory
+                    && m.total > 0
+                {
+                    let percent = m.used as f64 / m.total as f64 * 100.0;
+                    h.memory.push(now.boot_ms, percent);
+                }
+                match cpu {
+                    Ok(Some(percent)) => s.cpu_percent.update(Ok(percent), now),
+                    // 差分を取り直している間は、前の値を残さない
+                    Ok(None) => s.cpu_percent = Observed::pending(s.cpu_percent.source),
+                    Err(e) => s.cpu_percent.update(Err(e), now),
+                }
+                s.memory.update(memory, now);
+                s.load.update(load, now);
+                s.uptime_secs.update(uptime, now);
+                s.host.update(host, now);
+                s.gpus.update(gpus, now);
+            })
+        },
+        panicked: |_| {
+            Box::new(|state| {
+                let s = &mut state.snapshot;
+                fail(&mut s.cpu_percent);
+                fail(&mut s.memory);
+                fail(&mut s.load);
+                fail(&mut s.uptime_secs);
+                fail(&mut s.host);
+                fail(&mut s.gpus);
+            })
+        },
+    };
+}
+
+impl Collector<(AgentScanner, CpuWatch)> {
+    const AGENTS: Self = Self {
+        collect: |(scanner, watch), config| {
+            let now = config.clock.now();
+            let result = scanner.scan(now);
+            match &result {
+                Ok(list) => watch.observe(&list.agents, now.boot_ms),
+                Err(_) => watch.reset(),
+            }
+            Box::new(move |state| {
+                let s = &mut state.snapshot;
+                s.agents.update(result, now);
+                // 一時的な失敗では、残っている前回の一覧から作り直す
+                let agents = s.agents.value.as_ref().map_or(&[][..], |l| &l.agents);
+                s.alerts = watch.alerts(agents, now.boot_ms);
+            })
+        },
+        panicked: |(_, watch)| {
+            watch.reset();
+            Box::new(|state| {
+                fail(&mut state.snapshot.agents);
+                state.snapshot.alerts.clear();
+            })
+        },
+    };
+}
+
+impl Collector<()> {
+    const STORAGE: Self = Self {
+        collect: |_, config| {
+            let now = config.clock.now();
+            let result =
+                MountTable::read(&config.roots).map(|t| read_filesystems(&t, now, &statvfs));
+            Box::new(move |state| state.snapshot.filesystems.update(result, now))
+        },
+        panicked: |_| Box::new(|state| fail(&mut state.snapshot.filesystems)),
+    };
+
+    const DOCKER: Self = Self {
+        collect: |_, config| {
+            let now = config.clock.now();
+            // 後から起動したDockerにも追従できるよう、毎回接続先から決め直す
+            let result = MountTable::read(&config.roots)
+                .and_then(|mounts| docker_endpoint(&config.docker, &mounts, &probe_link))
+                .and_then(|endpoint| {
+                    let deadline = Deadline::new(&*config.clock, config.http_timeout);
+                    read_container_names(&endpoint, &deadline)
+                });
+            Box::new(move |state| state.snapshot.container_names.update(result, now))
+        },
+        panicked: |_| Box::new(|state| fail(&mut state.snapshot.container_names)),
+    };
+
+    const OLLAMA: Self = Self {
+        collect: |_, config| {
+            let now = config.clock.now();
+            let deadline = Deadline::new(&*config.clock, config.http_timeout);
+            let result = read_loaded_models(&config.ollama, &deadline, now);
+            Box::new(move |state| state.snapshot.ollama.update(result, now))
+        },
+        panicked: |_| Box::new(|state| fail(&mut state.snapshot.ollama)),
+    };
+}
+
+/// fがpanicしたらon_panicを呼んでfalseを返す
+pub fn run_guarded(f: impl FnOnce(), on_panic: impl FnOnce()) -> bool {
+    let finished = catch_unwind(AssertUnwindSafe(f)).is_ok();
+    if !finished {
+        on_panic();
+    }
+    finished
+}
