@@ -40,6 +40,8 @@ pub struct App {
     pub expanded: BTreeSet<String>,
     /// 詳細を開いたAgentの(pid, start_ticks)
     pub detail: Option<(u32, u64)>,
+    /// 端末の行数。行で送る画面が、末尾より先へ進まないために使う。0は不明
+    pub terminal_height: u16,
 }
 
 impl App {
@@ -61,7 +63,11 @@ impl App {
                 self.selected = Some(self.selected.map_or(first, |i| i + 1));
                 self.clamp(s);
             }
-            KeyCode::Up => self.selected = self.selected.map(|i| i.saturating_sub(1)),
+            KeyCode::Up => {
+                // 直前に端末の高さが変わっていても、今の位置から1行戻る
+                self.clamp(s);
+                self.selected = self.selected.map(|i| i.saturating_sub(1));
+            }
             KeyCode::Enter => self.open(s),
             KeyCode::Esc => self.back(s),
             _ => {}
@@ -136,19 +142,30 @@ impl App {
         }
     }
 
+    /// 先頭行に指定できる位置の数。最後の1画面分より先へは送らない
+    fn tops(&self, s: &Snapshot, lines: usize) -> usize {
+        // 見出しの1行と、警告があればその1行を除く
+        let other = 1 + u16::from(!s.alerts.is_empty());
+        let body = usize::from(self.terminal_height.saturating_sub(other)).max(1);
+        lines.saturating_sub(body) + 1
+    }
+
     /// 選択できる行の数。OverviewではAGENTSに続けてLLMSの行。
-    /// 選択行の無い画面と詳細では、内容の行数
+    /// 選択行の無い画面と詳細では、先頭行に指定できる位置の数
     fn selectable(&self, s: &Snapshot) -> usize {
         let models = s.ollama.value.as_ref().map_or(0, Vec::len);
         if let Some(agent) = self.detail.and_then(|key| screens::find_agent(s, key)) {
-            return screens::detail_lines(s, agent, 0).len();
+            return self.tops(s, screens::detail_lines(s, agent, 0).len());
         }
         match self.screen {
             Screen::Overview => agent_rows(s).len() + models,
             Screen::Agents => screens::entries(s, &self.expanded).len(),
             Screen::Llms => models,
-            Screen::System => screens::system_lines(s, 0).len(),
-            Screen::Resources => screens::resource_lines(s, &Default::default(), 0, 0).len(),
+            Screen::System => self.tops(s, screens::system_lines(s, 0).len()),
+            Screen::Resources => {
+                let lines = screens::resource_lines(s, &Default::default(), 0, 0);
+                self.tops(s, lines.len())
+            }
         }
     }
 }

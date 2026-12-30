@@ -155,7 +155,7 @@ fn partial_scan_marks_both_counts() {
 #[test]
 fn screens_without_rows_scroll_by_one_line() {
     let (mut app, s) = (on(Screen::System), snapshot());
-    assert!(!show(&app, &s, 80, 6).contains("Uptime  1d\nCPU"));
+    assert!(!show(&app, &s, 80, 6).contains("Test CPU"));
     press(&mut app, &s, &[Down]);
     let t = show(&app, &s, 80, 6);
     assert!(
@@ -177,4 +177,21 @@ fn container_child_detail_returns_to_its_row() {
     );
     press(&mut app, &s, &[Esc]);
     assert_eq!((app.screen, app.selected), (Screen::Agents, Some(3)));
+}
+
+#[test]
+fn up_moves_the_view_at_once_after_the_end() {
+    let (mut app, s) = (on(Screen::System), snapshot());
+    let top = |app: &App, h| lines(&screen(app, &s, 80, h))[1].clone();
+    app.terminal_height = 8;
+    press(&mut app, &s, &[Down; 20]);
+    assert!(top(&app, 8).starts_with("CPU"));
+    press(&mut app, &s, &[Up]);
+    assert!(top(&app, 8).starts_with("Uptime"), "{}", top(&app, 8));
+
+    // 端末が高くなった直後の↑も、すぐに効く
+    press(&mut app, &s, &[Down; 20]);
+    app.terminal_height = 10;
+    press(&mut app, &s, &[Up]);
+    assert!(top(&app, 10).starts_with("Kernel"), "{}", top(&app, 10));
 }

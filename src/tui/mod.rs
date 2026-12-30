@@ -153,6 +153,7 @@ pub fn run(store: Arc<Store>) -> io::Result<()> {
             let second = now.unix_ms / 1_000;
             if drawn != Some(second) {
                 let snapshot = store.snapshot();
+                app.terminal_height = terminal.size()?.height;
                 app.clamp(&snapshot);
                 let (history, clock) = (store.history(), local_time(now));
                 terminal.draw(|f| draw(f, &snapshot, &history, &app, now, &clock))?;
@@ -169,10 +170,12 @@ pub fn run(store: Arc<Store>) -> io::Result<()> {
                 };
             // 続けて届いた分は、描画1回にまとめる
             for event in iter::once(first).chain(input.try_iter().take(MAX_QUEUED)) {
-                if let Event::Key(key) = event?
-                    && app.on_key(key, &store.snapshot()) == Action::Quit
-                {
-                    return Ok(());
+                match event? {
+                    Event::Key(key) if app.on_key(key, &store.snapshot()) == Action::Quit => {
+                        return Ok(());
+                    }
+                    Event::Resize(_, height) => app.terminal_height = height,
+                    _ => {}
                 }
             }
             drawn = None;
