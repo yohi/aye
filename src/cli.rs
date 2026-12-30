@@ -1,13 +1,14 @@
 use crate::{
     collect::{
-        agents::{Agent, AgentKind, AgentList, Project},
+        agents::{Agent, AgentKind, AgentList},
         ollama::{LoadedModel, Placement},
     },
     model::{Observed, Status},
     store::{Config, Snapshot, Store},
+    tui,
     view::{
         Row, agent_count, agent_rows, alert_line, clean, fit_head, fmt_bytes, fmt_duration,
-        no_agents_message, short,
+        no_agents_message, percent, project_name, short,
     },
 };
 use clap::{Parser, Subcommand};
@@ -24,6 +25,7 @@ use unicode_width::UnicodeWidthStr;
 const CLI_FAST: Duration = Duration::from_millis(500);
 const CLI_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const NO_TERMINAL: &str = "aye: the TUI needs a terminal; try 'aye status'";
+const TERMINAL_FAILED: &str = "aye: the terminal could not be used";
 
 #[derive(Parser)]
 #[command(name = "aye", about = "Monitor local resources and AI agents")]
@@ -64,14 +66,21 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return u8::try_from(e.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from);
         }
     };
-    if command == Command::Tui {
-        if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
-            let _ = writeln!(io::stderr(), "{NO_TERMINAL}");
-        }
-        // TUIはまだつないでいない
+    if command == Command::Tui && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        let _ = writeln!(io::stderr(), "{NO_TERMINAL}");
         return ExitCode::FAILURE;
     }
+    // TUIのフックは、これを引き継いで重ねる
     silence_collector_panics();
+    if command == Command::Tui {
+        return match tui::run(Store::start(Config::from_env())) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                let _ = writeln!(io::stderr(), "{TERMINAL_FAILED}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut config = Config::from_env();
     config.fast = CLI_FAST;
     let store = Store::start(config);
@@ -269,14 +278,6 @@ fn table_line(name_width: usize, cells: [&str; 7]) -> String {
     line.trim_end().to_string()
 }
 
-fn project_name(project: &Project) -> String {
-    match project {
-        Project::Repo(name) | Project::Dir(name) => clean(name),
-        Project::Home => "~".to_string(),
-        Project::Deleted => "(deleted)".to_string(),
-    }
-}
-
 fn llms_text(s: &Snapshot) -> String {
     let mut lines = Vec::new();
     match &s.ollama.value {
@@ -375,10 +376,6 @@ fn agents_note(list: Option<&AgentList>) -> String {
     .map(AgentKind::name)
     .join(", ");
     format!("{partial}  supported: {supported}")
-}
-
-fn percent(value: &f64) -> String {
-    format!("{value:.0}%")
 }
 
 /// メインスレッド以外のpanicは何も出さない。例外の詳細を画面に出さないため

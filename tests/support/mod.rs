@@ -6,8 +6,16 @@ use aye::{
         Roots, agents::*, docker::DockerSource, gpu::Gpu, http::Endpoint, ollama::*, resources::*,
         storage::*,
     },
+    history::History,
     model::*,
     store::*,
+    tui::{self, app::*},
+};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
 };
 use std::{
     fs,
@@ -433,4 +441,29 @@ pub fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("timed out: {what}");
+}
+
+pub fn screen(app: &App, s: &Snapshot, w: u16, h: u16) -> Buffer {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut hist = History::default();
+    hist.cpu.push(0, 12.0);
+    t.draw(|f| tui::draw(f, s, &hist, app, at(0), "12:40:05"))
+        .unwrap();
+    t.backend().buffer().clone()
+}
+pub fn lines(b: &Buffer) -> Vec<String> {
+    (0..b.area.height)
+        .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect())
+        .collect()
+}
+pub fn show(app: &App, s: &Snapshot, w: u16, h: u16) -> String {
+    lines(&screen(app, s, w, h)).join("\n")
+}
+pub fn press(app: &mut App, s: &Snapshot, codes: &[KeyCode]) -> Action {
+    let mut last = Action::None;
+    for c in codes {
+        last = app.on_key(KeyEvent::new(*c, KeyModifiers::NONE), s);
+        app.clamp(s);
+    }
+    last
 }

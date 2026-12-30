@@ -1,6 +1,6 @@
 use crate::{
     alerts::Alert,
-    collect::agents::{Agent, AgentList},
+    collect::agents::{Agent, AgentList, Project},
     model::{Observed, Status, reason},
     store::Snapshot,
 };
@@ -147,6 +147,18 @@ pub fn fmt_duration(secs: u64) -> String {
         60..3_600 => format!("{}m", secs / 60),
         3_600..86_400 => format!("{}h", secs / 3_600),
         _ => format!("{}d", secs / 86_400),
+    }
+}
+
+pub fn percent(value: &f64) -> String {
+    format!("{value:.0}%")
+}
+
+pub fn project_name(project: &Project) -> String {
+    match project {
+        Project::Repo(name) | Project::Dir(name) => clean(name),
+        Project::Home => "~".to_string(),
+        Project::Deleted => "(deleted)".to_string(),
     }
 }
 
