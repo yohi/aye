@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod gpu;
 pub mod resources;
 pub mod storage;

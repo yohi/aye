@@ -72,3 +72,58 @@ impl FakeRoot {
         }
     }
 }
+
+pub struct ProcSpec {
+    pub pid: u32,
+    pub ppid: u32,
+    pub comm: &'static str,
+    pub state: char,
+    pub ticks: u64,
+    pub start: u64,
+    pub rss_pages: u64,
+    pub exe: &'static str,
+    pub cwd: PathBuf,
+    pub cmdline: &'static str,
+    pub cgroup: String,
+    pub ns: &'static str,
+}
+impl Default for ProcSpec {
+    fn default() -> Self {
+        Self {
+            pid: 1,
+            ppid: 0,
+            comm: "zsh",
+            state: 'S',
+            ticks: 0,
+            start: 100,
+            rss_pages: 10,
+            exe: "/usr/bin/zsh",
+            cwd: "/srv/x".into(),
+            cmdline: "zsh\0",
+            cgroup: "0::/user.slice\n".into(),
+            ns: "mnt:[1]",
+        }
+    }
+}
+impl FakeRoot {
+    pub fn proc(&self, p: ProcSpec) {
+        let d = format!("proc/{}", p.pid);
+        // 3番目以降の項目: state ppid ... utime(14) stime(15) ... starttime(22) vsize(23) rss(24)
+        self.write(
+            &format!("{d}/stat"),
+            &format!(
+                "{} ({}) {} {} 0 0 0 0 0 0 0 0 0 {} 0 0 0 20 0 1 0 {} 0 {} 0\n",
+                p.pid, p.comm, p.state, p.ppid, p.ticks, p.start, p.rss_pages
+            ),
+        );
+        self.write(&format!("{d}/comm"), &format!("{}\n", p.comm));
+        self.write(&format!("{d}/cmdline"), p.cmdline);
+        self.write(&format!("{d}/environ"), "API_KEY=SENTINEL_SECRET\0");
+        self.write(&format!("{d}/cgroup"), &p.cgroup);
+        if !p.exe.is_empty() {
+            self.link(&format!("{d}/exe"), p.exe);
+        } // 空なら読めないexe
+        self.link(&format!("{d}/cwd"), &p.cwd);
+        self.link(&format!("{d}/ns/mnt"), p.ns);
+    }
+}
