@@ -1,5 +1,6 @@
 pub mod app;
 mod overview;
+mod screens;
 pub mod widgets;
 
 use crate::{
@@ -80,6 +81,8 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
     }
     if app.screen == Screen::Overview {
         overview::draw(f, body, s, h, app.selected, now);
+    } else {
+        screens::draw(f, body, s, h, app, now);
     }
 }
 

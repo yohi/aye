@@ -1,6 +1,9 @@
 use crate::{
     alerts::Alert,
-    collect::agents::{Agent, AgentList, Project},
+    collect::{
+        agents::{Agent, AgentList, Project},
+        ollama::Placement,
+    },
     model::{Observed, Status, reason},
     store::Snapshot,
 };
@@ -159,6 +162,14 @@ pub fn project_name(project: &Project) -> String {
         Project::Repo(name) | Project::Dir(name) => clean(name),
         Project::Home => "~".to_string(),
         Project::Deleted => "(deleted)".to_string(),
+    }
+}
+
+pub fn placement_name(placement: &Placement) -> String {
+    match placement {
+        Placement::Cpu => "CPU".to_string(),
+        Placement::Gpu => "GPU".to_string(),
+        Placement::Mixed { gpu_percent } => format!("CPU/GPU {gpu_percent}% GPU"),
     }
 }
 

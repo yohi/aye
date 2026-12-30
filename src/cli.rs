@@ -1,14 +1,14 @@
 use crate::{
     collect::{
         agents::{Agent, AgentKind, AgentList},
-        ollama::{LoadedModel, Placement},
+        ollama::LoadedModel,
     },
     model::{Observed, Status},
     store::{Config, Snapshot, Store},
     tui,
     view::{
         Row, agent_count, agent_rows, alert_line, clean, fit_head, fmt_bytes, fmt_duration,
-        no_agents_message, percent, project_name, short,
+        no_agents_message, percent, placement_name, project_name, short,
     },
 };
 use clap::{Parser, Subcommand};
@@ -311,11 +311,7 @@ fn model_line(m: &LoadedModel, outer: Status) -> String {
         short(&m.context_length, u64::to_string),
         short(&m.size_bytes, |n| fmt_bytes(*n)),
         short(&m.vram_bytes, |n| fmt_bytes(*n)),
-        short(&m.placement, |p| match p {
-            Placement::Cpu => "CPU".to_string(),
-            Placement::Gpu => "GPU".to_string(),
-            Placement::Mixed { gpu_percent } => format!("CPU/GPU {gpu_percent}% GPU"),
-        }),
+        short(&m.placement, placement_name),
     )
 }
 

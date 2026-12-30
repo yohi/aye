@@ -32,11 +32,11 @@ const BORDERS: u16 = 2;
 
 const NAME_WIDTH: usize = 12;
 const WIDE_NAME_WIDTH: usize = 24;
-const CPU_WIDTH: usize = 5;
-const RSS_WIDTH: usize = 7;
-const GAP: &str = "  ";
-const PROJECT_FROM: u16 = 44;
-const RSS_FROM: u16 = 32;
+pub(super) const CPU_WIDTH: usize = 5;
+pub(super) const RSS_WIDTH: usize = 7;
+pub(super) const GAP: &str = "  ";
+pub(super) const PROJECT_FROM: u16 = 44;
+pub(super) const RSS_FROM: u16 = 32;
 
 pub(super) fn draw(
     f: &mut Frame,
@@ -156,7 +156,7 @@ fn draw_tiles(buf: &mut Buffer, areas: Vec<Rect>, s: &Snapshot, h: &History, now
 }
 
 /// 値が中に出るタイルの見出し。Ok以外なら状態も添える
-fn titled<T>(name: &str, o: &Observed<T>) -> String {
+pub(super) fn titled<T>(name: &str, o: &Observed<T>) -> String {
     match o.status {
         Status::Ok => name.to_string(),
         _ => format!("{name} {}", status_word(o.status)),
@@ -171,7 +171,7 @@ fn reason_lines<T>(o: &Observed<T>, width: usize) -> [Line<'static>; 2] {
 }
 
 /// "35/60G"。単位が同じなら1つにまとめる
-fn used_of(used: u64, total: u64) -> String {
+pub(super) fn used_of(used: u64, total: u64) -> String {
     let (used, total) = (fmt_bytes(used), fmt_bytes(total));
     let unit = total.trim_start_matches(|c: char| !c.is_alphabetic());
     format!("{}/{total}", used.strip_suffix(unit).unwrap_or(&used))
@@ -197,37 +197,10 @@ fn root_usage(s: &Snapshot) -> Observed<DiskUsage> {
 
 /// widthは画面全体の幅。狭いほど列を省く
 fn agent_lines(s: &Snapshot, width: u16) -> Vec<String> {
-    let name_width = if width >= WIDE {
-        WIDE_NAME_WIDTH
-    } else {
-        NAME_WIDTH
-    };
     agent_rows(s)
         .iter()
         .map(|row| {
-            let (name, cpu, rss, project) = match row {
-                Row::Agent(a) => (
-                    fit_head(a.kind.name(), name_width),
-                    &a.cpu_percent,
-                    &a.rss_bytes,
-                    short(&a.project, project_name),
-                ),
-                Row::Container {
-                    label,
-                    agents,
-                    cpu,
-                    rss,
-                    ..
-                } => {
-                    let plural = if agents.len() == 1 { "" } else { "s" };
-                    (
-                        fit_tail(label, name_width),
-                        cpu,
-                        rss,
-                        format!("{} agent{plural}", agents.len()),
-                    )
-                }
-            };
+            let (name, cpu, rss, project) = row_cells(row, name_width(width));
             let mut cells = vec![name, right(&short(cpu, percent), CPU_WIDTH)];
             if width >= RSS_FROM {
                 cells.push(right(&short(rss, |n| fmt_bytes(*n)), RSS_WIDTH));
@@ -240,7 +213,45 @@ fn agent_lines(s: &Snapshot, width: u16) -> Vec<String> {
         .collect()
 }
 
-fn right(s: &str, width: usize) -> String {
+pub(super) fn name_width(width: u16) -> usize {
+    if width >= WIDE {
+        WIDE_NAME_WIDTH
+    } else {
+        NAME_WIDTH
+    }
+}
+
+/// 名前(幅を揃える)、CPU、RSS、PROJECT
+pub(super) fn row_cells<'r>(
+    row: &'r Row,
+    name_width: usize,
+) -> (String, &'r Observed<f64>, &'r Observed<u64>, String) {
+    match row {
+        Row::Agent(a) => (
+            fit_head(a.kind.name(), name_width),
+            &a.cpu_percent,
+            &a.rss_bytes,
+            short(&a.project, project_name),
+        ),
+        Row::Container {
+            label,
+            agents,
+            cpu,
+            rss,
+            ..
+        } => {
+            let plural = if agents.len() == 1 { "" } else { "s" };
+            (
+                fit_tail(label, name_width),
+                cpu,
+                rss,
+                format!("{} agent{plural}", agents.len()),
+            )
+        }
+    }
+}
+
+pub(super) fn right(s: &str, width: usize) -> String {
     format!("{s:>width$}")
 }
 
@@ -333,7 +344,7 @@ fn draw_models(
     selected_y
 }
 
-fn model_line(m: &LoadedModel, outer: Status, width: usize) -> String {
+pub(super) fn model_line(m: &LoadedModel, outer: Status, width: usize) -> String {
     /// 名前にこれだけ残せなければ、activityを省く
     const MIN_NAME: usize = 8;
     let loaded = if outer == Status::Stale {
@@ -357,7 +368,7 @@ fn model_line(m: &LoadedModel, outer: Status, width: usize) -> String {
 }
 
 /// 色だけに頼らず、選択行には左の余白に印も付ける
-fn draw_row(buf: &mut Buffer, inner: Rect, y: u16, text: &str, selected: bool) {
+pub(super) fn draw_row(buf: &mut Buffer, inner: Rect, y: u16, text: &str, selected: bool) {
     let row = Rect::new(inner.x, y, inner.width, 1);
     Line::raw(fit_head(text, usize::from(inner.width))).render(row, buf);
     if selected {
