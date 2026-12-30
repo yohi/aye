@@ -1,0 +1,290 @@
+mod support;
+use aye::{
+    collect::{gpu::*, resources::*, storage::*, *},
+    model::*,
+};
+use std::{cell::RefCell, path::Path};
+use support::*;
+
+#[test]
+fn cpu_uses_delta_and_does_not_double_count_guest() {
+    let f = FakeRoot::new();
+    f.write("proc/stat", "cpu 100 0 100 700 100 0 0 0 50 0\n");
+    let a = read_cpu_times(&f.roots()).unwrap();
+    assert_eq!((a.total, a.idle), (1000, 800));
+    let mut m = CpuMeter::default();
+    assert_eq!(m.observe(a, at(0)), None);
+    assert_eq!(
+        m.observe(
+            CpuTimes {
+                total: 1100,
+                idle: 875
+            },
+            at(2_000)
+        ),
+        Some(25.0)
+    );
+    assert_eq!(
+        m.observe(
+            CpuTimes {
+                total: 1100,
+                idle: 875
+            },
+            at(4_000)
+        ),
+        None
+    );
+}
+
+#[test]
+fn cpu_restarts_after_a_gap() {
+    let mut m = CpuMeter::default();
+    m.observe(CpuTimes { total: 0, idle: 0 }, at(0));
+    assert_eq!(
+        m.observe(
+            CpuTimes {
+                total: 100,
+                idle: 0
+            },
+            at(6_001)
+        ),
+        None
+    );
+    assert_eq!(
+        m.observe(
+            CpuTimes {
+                total: 200,
+                idle: 50
+            },
+            at(8_001)
+        ),
+        Some(50.0)
+    );
+}
+
+#[test]
+fn memory_is_total_minus_available() {
+    let f = FakeRoot::new();
+    f.write("proc/meminfo", "MemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: 400 kB\nSwapTotal: 10 kB\nSwapFree: 4 kB\n");
+    let m = read_memory(&f.roots()).unwrap();
+    assert_eq!((m.total, m.used, m.swap_used), (1_024_000, 614_400, 6_144));
+}
+
+#[test]
+fn broken_files_are_failures_not_zero() {
+    let f = FakeRoot::new();
+    f.write("proc/stat", "garbage");
+    f.write("proc/meminfo", "MemTotal: 1000 kB\n");
+    assert_eq!(
+        read_cpu_times(&f.roots()).unwrap_err(),
+        Failure::Definite(reason::INVALID)
+    );
+    assert_eq!(
+        read_memory(&f.roots()).unwrap_err(),
+        Failure::Definite(reason::INVALID)
+    );
+}
+
+#[test]
+fn only_safe_local_mounts_are_measured() {
+    let f = FakeRoot::new();
+    f.write(
+        "proc/self/mountinfo",
+        "\
+1 0 8:1 / / rw - ext4 /dev/a rw
+2 1 0:5 / /proc rw - proc proc rw,hidepid=invisible
+3 1 8:1 /x /bind rw - ext4 /dev/a rw
+4 1 0:9 / /mnt/my\\040nas rw shared:1 - nfs4 h:/e rw
+5 4 8:2 / /mnt/my\\040nas/usb rw - ext4 /dev/b rw
+6 1 0:10 / /auto rw - autofs systemd-1 rw
+7 1 0:11 / /tmp rw - tmpfs tmpfs rw
+",
+    );
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert_eq!(t.proc_hides_pids, Some(true));
+    let calls = RefCell::new(vec![]);
+    let fs = read_filesystems(&t, at(0), &|p: &Path| {
+        calls.borrow_mut().push(p.to_path_buf());
+        Ok(DiskUsage {
+            total: 10,
+            used: 4,
+            percent: 40.0,
+        })
+    });
+    assert_eq!(*calls.borrow(), [Path::new("/")]);
+    let got: Vec<_> = fs
+        .iter()
+        .map(|f| (f.mount.as_str(), f.usage.status))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("/", Status::Ok),
+            ("/mnt/my nas", Status::Unsupported),
+            ("/mnt/my nas/usb", Status::Unsupported)
+        ]
+    );
+    for (path, safe) in [
+        ("/srv/a", true),
+        ("/tmp/a", true),
+        ("/auto/a", false),
+        ("/mnt/my nas/usb/a", false),
+        ("/automatic", true),
+    ] {
+        assert_eq!(t.is_safe(Path::new(path)), safe, "{path}");
+    }
+}
+
+#[test]
+fn paths_are_resolved_without_touching_unsafe_mounts() {
+    let f = FakeRoot::new();
+    f.write("proc/self/mountinfo", "1 0 8:1 / / rw - ext4 a rw\n2 1 0:7 / /run rw - tmpfs t rw\n3 1 0:9 / /nas rw - nfs4 h:/ rw\n4 1 0:8 / /auto rw - autofs x rw\n");
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert_eq!(t.proc_hides_pids, None);
+    let calls = RefCell::new(Vec::<String>::new());
+    let get = |p: &str| {
+        calls.borrow_mut().clear();
+        let r = resolve_local(Path::new(p), &t, &|p| {
+            let p = p.to_str().unwrap();
+            calls.borrow_mut().push(p.into());
+            match p {
+                "/var/run" => Ok(Some("../run".into())),
+                "/abs" => Ok(Some("/run".into())),
+                "/far" => Ok(Some("/nas/x".into())),
+                "/loop" => Ok(Some("/loop".into())),
+                "/locked/s" => Err(std::io::ErrorKind::PermissionDenied.into()),
+                "/none" => Err(std::io::ErrorKind::NotFound.into()),
+                _ => Ok(None),
+            }
+        });
+        (r, calls.borrow().clone())
+    };
+    let unsafe_path = Err(Failure::Definite(reason::UNVERIFIED));
+    assert_eq!(get("/var/run/d.sock").0, Ok("/run/d.sock".into()));
+    assert_eq!(get("/abs/d.sock").0, Ok("/run/d.sock".into()));
+    assert_eq!(get("/nas/d.sock"), (unsafe_path.clone(), vec![]));
+    assert_eq!(get("/auto/d.sock"), (unsafe_path.clone(), vec![]));
+    assert_eq!(
+        get("/far/d.sock"),
+        (unsafe_path.clone(), vec!["/far".to_string()])
+    );
+    assert_eq!(get("/loop/d.sock").0, unsafe_path);
+    assert_eq!(get("run/d.sock"), (unsafe_path, vec![]));
+    assert_eq!(
+        get("/locked/s").0,
+        Err(Failure::Definite(reason::PERMISSION))
+    );
+    assert_eq!(get("/none").0, Err(Failure::Definite(reason::NOT_FOUND)));
+    assert!(!MountTable::default().is_safe(Path::new("/")));
+}
+
+#[test]
+fn gpu_states_are_distinct() {
+    let f = FakeRoot::new();
+    assert_eq!(
+        read_gpus(&f.roots(), at(0)).unwrap_err(),
+        Failure::Definite(reason::NO_GPU)
+    );
+    for (n, vendor, driver, busy) in [
+        (0, "0x8086", "i915", None),
+        (1, "0x1002", "amdgpu", Some("37\n")),
+        (2, "0x1002", "amdgpu", None),
+        (3, "0x1002", "amdgpu", Some("1\n")),
+        (4, "0x1002", "amdgpu", Some("bad")),
+    ] {
+        let d = format!("sys/class/drm/card{n}/device");
+        f.write(&format!("{d}/vendor"), vendor);
+        f.write(&format!("{d}/uevent"), &format!("DRIVER={driver}\n"));
+        if let Some(b) = busy {
+            f.write(&format!("{d}/gpu_busy_percent"), b);
+        }
+    }
+    f.write("sys/class/drm/card0-DP-1/status", "connected\n");
+    f.deny("sys/class/drm/card3/device/gpu_busy_percent");
+    let g = read_gpus(&f.roots(), at(0)).unwrap();
+    assert_eq!(g[0].name, "Intel (i915)");
+    assert_eq!(g[1].usage_percent.value, Some(37.0));
+    let got: Vec<_> = g
+        .iter()
+        .map(|g| (g.usage_percent.status, g.usage_percent.reason))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Status::Unsupported, Some(reason::NOT_SUPPORTED)),
+            (Status::Ok, None),
+            (Status::Unsupported, Some(reason::NOT_SUPPORTED)),
+            (Status::Unavailable, Some(reason::PERMISSION)),
+            (Status::Unavailable, Some(reason::INVALID)),
+        ]
+    );
+}
+
+#[test]
+fn host_load_and_uptime_are_read_from_their_files() {
+    let f = FakeRoot::new();
+    f.write("etc/os-release", "NAME=X\nPRETTY_NAME=\"Test OS 1\"\n");
+    f.write("proc/sys/kernel/osrelease", "6.1.0\n");
+    f.write("proc/sys/kernel/hostname", "box\n");
+    f.write(
+        "proc/cpuinfo",
+        "processor\t: 0\nmodel name\t: Test CPU\n\nprocessor\t: 1\nmodel name\t: Test CPU\n",
+    );
+    f.write("proc/loadavg", "0.50 1.25 2.00 1/100 42\n");
+    let r = f.roots();
+    let h = read_host(&r).unwrap();
+    assert_eq!(
+        (
+            h.os.as_str(),
+            h.kernel.as_str(),
+            h.hostname.as_str(),
+            h.cpu_model.as_str(),
+            h.cpu_count
+        ),
+        ("Test OS 1", "6.1.0", "box", "Test CPU", 2)
+    );
+    assert_eq!(read_load(&r).unwrap(), [0.5, 1.25, 2.0]);
+    assert_eq!(read_uptime(&r).unwrap(), 1000.0);
+    assert_eq!(
+        read_memory(&r).unwrap_err(),
+        Failure::Definite(reason::NOT_FOUND)
+    );
+}
+
+#[test]
+fn io_errors_are_classified_without_details() {
+    use std::io::ErrorKind as K;
+    for (kind, want) in [
+        (K::TimedOut, Failure::Transient(reason::TIMEOUT)),
+        (K::WouldBlock, Failure::Transient(reason::TIMEOUT)),
+        (K::Interrupted, Failure::Transient(reason::TIMEOUT)),
+        (K::ConnectionReset, Failure::Transient(reason::INCOMPLETE)),
+        (K::BrokenPipe, Failure::Transient(reason::INCOMPLETE)),
+        (K::UnexpectedEof, Failure::Transient(reason::INCOMPLETE)),
+        (K::NotFound, Failure::Definite(reason::NOT_FOUND)),
+        (K::PermissionDenied, Failure::Definite(reason::PERMISSION)),
+        (K::ConnectionRefused, Failure::Definite(reason::REFUSED)),
+        (K::Other, Failure::Definite(reason::IO)),
+    ] {
+        assert_eq!(classify(&kind.into()), want, "{kind:?}");
+    }
+    assert_eq!(Roots::system().proc, Path::new("/proc"));
+}
+
+#[test]
+fn links_and_capacity_are_read_from_the_real_filesystem() {
+    let f = FakeRoot::new();
+    f.write("home/file", "x");
+    f.link("home/link", "file");
+    assert_eq!(
+        probe_link(&f.path("home/link")).unwrap(),
+        Some("file".into())
+    );
+    assert_eq!(probe_link(&f.path("home/file")).unwrap(), None);
+    let u = statvfs(&f.path("home")).unwrap();
+    assert!(u.total > 0 && u.used <= u.total && (0.0..=100.0).contains(&u.percent));
+    assert_eq!(
+        statvfs(&f.path("none")).unwrap_err(),
+        Failure::Definite(reason::NOT_FOUND)
+    );
+}
