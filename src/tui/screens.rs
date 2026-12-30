@@ -81,10 +81,11 @@ pub(super) fn system_lines(s: &Snapshot, width: usize) -> Vec<Line<'static>> {
         ("Memory", worded(&s.memory, |m| fmt_bytes(m.total))),
         ("Swap", worded(&s.memory, |m| fmt_bytes(m.swap_total))),
     ];
+    // 長いマウント先で値が切れないように、値を先に書く
     match &s.filesystems.value {
         Some(list) => items.extend(list.iter().map(|f| {
             let total = worded(&f.usage, |u| fmt_bytes(u.total));
-            ("Storage", format!("{}  {}  {total}", f.mount, f.fs_type))
+            ("Storage", format!("{total}  {}  {}", f.fs_type, f.mount))
         })),
         None => items.push(("Storage", missing(&s.filesystems))),
     }
@@ -126,13 +127,15 @@ pub(super) fn resource_lines(
     let load = worded(&s.load, |[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"));
     lines.push(line(format!("Load Average {load}"), width));
 
+    // 長いマウント先やGPU名で値が切れないように、値を先に書く
     match &s.filesystems.value {
         Some(list) => {
             for f in list {
                 let usage = worded(&f.usage, |u| {
                     format!("{}  {}", percent(&u.percent), used_of(u.used, u.total))
                 });
-                lines.push(line(format!("{}  {}  {usage}", f.mount, f.fs_type), width));
+                let text = format!("Disk {usage}  {}  {}", f.fs_type, f.mount);
+                lines.push(line(text, width));
                 if let Some(u) = &f.usage.value {
                     let (bar, style) = bar(u.percent, width);
                     lines.push(Line::styled(bar, style));
@@ -141,7 +144,6 @@ pub(super) fn resource_lines(
         }
         None => lines.push(line(format!("Storage {}", missing(&s.filesystems)), width)),
     }
-    // 長いGPU名で使用率が切れないように、値を先に書く
     match &s.gpus.value {
         Some(list) => lines.extend(list.iter().map(|g| {
             let usage = worded(&g.usage_percent, percent);
@@ -157,16 +159,6 @@ pub(super) fn resource_lines(
 pub(super) enum Entry<'a> {
     Top(Row<'a>),
     Child(&'a Agent),
-}
-
-impl<'a> Entry<'a> {
-    /// コンテナの行ならNone
-    pub(super) fn agent(&self) -> Option<&'a Agent> {
-        match self {
-            Entry::Top(Row::Agent(a)) | Entry::Child(a) => Some(a),
-            Entry::Top(Row::Container { .. }) => None,
-        }
-    }
 }
 
 pub(super) fn entries<'a>(s: &'a Snapshot, expanded: &BTreeSet<String>) -> Vec<Entry<'a>> {

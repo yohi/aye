@@ -195,3 +195,76 @@ fn up_moves_the_view_at_once_after_the_end() {
     press(&mut app, &s, &[Up]);
     assert!(top(&app, 10).starts_with("Kernel"), "{}", top(&app, 10));
 }
+
+fn set_cpu(s: &mut aye::store::Snapshot, pid: u32, cpu: f64) {
+    let agents = &mut s.agents.value.as_mut().unwrap().agents;
+    let a = agents.iter_mut().find(|a| a.pid == pid).unwrap();
+    a.cpu_percent = Observed::ok(cpu, "proc", at(0));
+}
+
+#[test]
+fn enter_opens_the_agent_that_was_selected_before_a_resort() {
+    let (mut app, mut s) = (on(Screen::Agents), snapshot());
+    press(&mut app, &s, &[Down, Down]);
+    set_cpu(&mut s, 2000, 200.0);
+    // clampを挟まず、並び替わった直後にEnterが届く
+    press(&mut app, &s, &[Enter]);
+    assert_eq!(app.detail, Some((2000, 1)));
+    press(&mut app, &s, &[Esc]);
+    assert_eq!(app.selected, Some(0));
+    // 詳細から戻った後も同じAgentを追う
+    set_cpu(&mut s, 2000, 1.0);
+    app.clamp(&s);
+    let t = show(&app, &s, 100, 24);
+    assert!(
+        t.lines().any(|l| l.contains('>') && l.contains("my-app")),
+        "{t}"
+    );
+}
+
+#[test]
+fn selected_container_is_followed_after_a_resort() {
+    let (mut app, mut s) = (on(Screen::Agents), snapshot());
+    press(&mut app, &s, &[Down, Down, Down]);
+    set_cpu(&mut s, 2101, 300.0);
+    app.clamp(&s);
+    assert_eq!(app.selected, Some(0));
+    press(&mut app, &s, &[Enter]);
+    assert!(app.expanded.contains(&"a".repeat(64)) && app.detail.is_none());
+}
+
+#[test]
+fn selected_model_is_followed_after_a_reorder() {
+    let (mut app, mut s) = (on(Screen::Llms), snapshot());
+    press(&mut app, &s, &[Down]);
+    let models = s.ollama.value.as_mut().unwrap();
+    let mut other = models[0].clone();
+    other.name = "other".into();
+    models.insert(0, other);
+    app.clamp(&s);
+    assert_eq!(app.selected, Some(1));
+}
+
+#[test]
+fn selection_moves_to_a_neighbour_only_when_its_target_is_gone() {
+    let (mut app, mut s) = (on(Screen::Agents), snapshot());
+    press(&mut app, &s, &[Down, Down]);
+    let agents = &mut s.agents.value.as_mut().unwrap().agents;
+    agents.retain(|a| a.pid != 2000);
+    app.clamp(&s);
+    assert_eq!(app.selected, Some(1));
+    // 移った先の行(lab-g)を、以後は追う
+    set_cpu(&mut s, 2101, 300.0);
+    app.clamp(&s);
+    assert_eq!(app.selected, Some(0));
+}
+
+#[test]
+fn long_mount_paths_do_not_hide_the_values() {
+    let mut s = snapshot();
+    s.filesystems.value.as_mut().unwrap()[0].mount = format!("/{}", "x".repeat(100));
+    let t = show(&on(Screen::Resources), &s, 44, 30);
+    has(&t, &["41%", "41/100G", "ext4"]);
+    let t = show(&on(Screen::System), &s, 44, 30);
+    has(&t, &["100G", "ext4"]);
+}

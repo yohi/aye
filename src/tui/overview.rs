@@ -38,6 +38,41 @@ pub(super) const GAP: &str = "  ";
 pub(super) const PROJECT_FROM: u16 = 44;
 pub(super) const RSS_FROM: u16 = 32;
 
+struct Heights {
+    tiles: u16,
+    models: u16,
+    lists: u16,
+}
+
+fn heights(wide: bool, agents: usize, models: usize) -> Heights {
+    // 1行も無ければ、説明を出す
+    let agents = match agents {
+        0 => MIN_AGENT_LINES as u16,
+        n => n.min(MIN_AGENT_LINES) as u16,
+    } + BORDERS;
+    let models = u16::try_from(models.max(1))
+        .unwrap_or(u16::MAX)
+        .saturating_add(BORDERS);
+    let (tiles, lists) = if wide {
+        (TILE_HEIGHT, agents.max(models))
+    } else {
+        (TILE_HEIGHT * 2, agents.saturating_add(models))
+    };
+    Heights {
+        tiles,
+        models,
+        lists,
+    }
+}
+
+/// 全体を見せるのに要る行数
+pub(super) fn content_height(s: &Snapshot, width: u16) -> usize {
+    let models = s.ollama.value.as_ref().map_or(0, Vec::len);
+    let heights = heights(width >= WIDE, agent_rows(s).len(), models);
+    usize::from(heights.tiles.saturating_add(heights.lists))
+}
+
+/// selectedは選択行の位置。行が1つも無ければ、先頭に見せる行の位置
 pub(super) fn draw(
     f: &mut Frame,
     area: Rect,
@@ -49,20 +84,11 @@ pub(super) fn draw(
     let wide = area.width >= WIDE;
     let agents = agent_lines(s, area.width);
     let models = s.ollama.value.as_deref().unwrap_or_default();
-    // 1行も無ければ、説明を出す
-    let agents_height = match agents.len() {
-        0 => MIN_AGENT_LINES as u16,
-        n => n.min(MIN_AGENT_LINES) as u16,
-    } + BORDERS;
-    let models_height = u16::try_from(models.len().max(1))
-        .unwrap_or(u16::MAX)
-        .saturating_add(BORDERS);
-
-    let (tiles_height, lists_height) = if wide {
-        (TILE_HEIGHT, agents_height.max(models_height))
-    } else {
-        (TILE_HEIGHT * 2, agents_height.saturating_add(models_height))
-    };
+    let Heights {
+        tiles: tiles_height,
+        models: models_height,
+        lists: lists_height,
+    } = heights(wide, agents.len(), models.len());
     // 収まらない分も含めて仮想バッファに描き、見える範囲だけを写す
     let height = tiles_height.saturating_add(lists_height).max(area.height);
     let mut body = Buffer::empty(Rect::new(0, 0, area.width, height));
@@ -85,12 +111,18 @@ pub(super) fn draw(
         selected_model,
     ));
 
-    // 選択行と、その次の行までを見せる
-    let offset = selected_y.map_or(0, |y| {
-        (y + 2)
-            .saturating_sub(area.height)
-            .min(height - area.height)
-    });
+    let hidden = height - area.height;
+    let rows = agents.len() + models.len();
+    let offset = match (selected, selected_y) {
+        (Some(top), _) if rows == 0 => u16::try_from(top).map_or(hidden, |top| top.min(hidden)),
+        // 最後の行を選んだら末尾まで見せる。その下に選べる行が無く、ほかに見る方法が無いため
+        (Some(i), _) if i + 1 >= rows && models.is_empty() => hidden,
+        // 横並びではモデルの行がAGENTSの末尾より上にあるので、その行は隠さない
+        (Some(i), Some(y)) if i + 1 >= rows => hidden.min(y),
+        // 選択行と、その次の行までを見せる
+        (_, Some(y)) => (y + 2).saturating_sub(area.height).min(hidden),
+        _ => 0,
+    };
     for y in 0..area.height {
         for x in 0..area.width {
             f.buffer_mut()[(area.x + x, area.y + y)] = body[(x, offset + y)].clone();

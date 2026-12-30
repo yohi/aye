@@ -187,3 +187,62 @@ fn hidden_agents_and_models_can_be_selected() {
     press(&mut app, &s, &[Enter]);
     assert_eq!(app.screen, Screen::Llms);
 }
+
+#[test]
+fn overview_enter_follows_the_selected_model() {
+    let (mut app, mut s) = (App::default(), snapshot());
+    s.agents.value.as_mut().unwrap().agents.truncate(1);
+    press(&mut app, &s, &[Down, Down]);
+    s.agents = snapshot().agents; // Agentが増え、モデルの行が下へずれる
+    press(&mut app, &s, &[Enter]);
+    assert_eq!(app.screen, Screen::Llms);
+}
+
+#[test]
+fn last_agent_row_shows_the_overview_to_its_end() {
+    let mut s = snapshot();
+    s.ollama = Observed::ok(vec![], "ollama", at(0));
+    for h in [14, 12] {
+        let mut app = App::default();
+        press(&mut app, &s, &[Down; 29]);
+        let l = lines(&screen(&app, &s, 44, h));
+        let t = l.join("\n");
+        assert!(t.contains("No models loaded") && t.contains(">"), "{t}");
+        assert!(l[usize::from(h) - 1].starts_with(ALERT), "{t}");
+    }
+}
+
+#[test]
+fn overview_without_rows_scrolls_by_line() {
+    let mut s = snapshot();
+    s.ollama = Observed::unavailable("ollama", reason::REFUSED);
+    s.agents.value.as_mut().unwrap().agents.clear();
+    for h in [14, 12] {
+        let mut app = App {
+            terminal_height: h,
+            ..Default::default()
+        };
+        assert!(!show(&app, &s, 44, h).contains("connection refused"));
+        press(&mut app, &s, &[Down]);
+        let first = lines(&screen(&app, &s, 44, h));
+        assert!(!first[1].contains("CPU 12%"), "{}", first.join("\n"));
+        press(&mut app, &s, &[Down; 30]);
+        let end = lines(&screen(&app, &s, 44, h));
+        assert!(end.join("\n").contains("connection refused"));
+        assert!(end[usize::from(h) - 1].starts_with(ALERT));
+        // 末尾を超えて送った後の↑も、すぐに効く
+        press(&mut app, &s, &[Up]);
+        assert_ne!(lines(&screen(&app, &s, 44, h))[1], end[1]);
+        // 行が現れても、送った位置をその行の選択とはみなさない
+        app.clamp(&snapshot());
+        assert_eq!(app.selected, None);
+    }
+}
+
+#[test]
+fn selected_model_stays_visible_on_a_short_wide_terminal() {
+    let (mut app, s) = (App::default(), snapshot());
+    press(&mut app, &s, &[Down; 30]);
+    let t = show(&app, &s, 100, 6);
+    assert!(t.contains(">bge-m3") || t.contains("> bge-m3"), "{t}");
+}

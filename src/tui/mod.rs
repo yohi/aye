@@ -148,15 +148,18 @@ pub fn run(store: Arc<Store>) -> io::Result<()> {
         let mut app = App::default();
         // 最後に描いた時刻(秒)。Noneなら描き直す
         let mut drawn = None;
+        // 最後に描いた内容。キー操作は、利用者が見ているこの内容に対して行う
+        let mut shown = store.snapshot();
         while !stop.load(Ordering::Relaxed) && !terminal_closed()? {
             let now = store.now();
             let second = now.unix_ms / 1_000;
             if drawn != Some(second) {
-                let snapshot = store.snapshot();
-                app.terminal_height = terminal.size()?.height;
-                app.clamp(&snapshot);
+                shown = store.snapshot();
+                let size = terminal.size()?;
+                (app.terminal_width, app.terminal_height) = (size.width, size.height);
+                app.clamp(&shown);
                 let (history, clock) = (store.history(), local_time(now));
-                terminal.draw(|f| draw(f, &snapshot, &history, &app, now, &clock))?;
+                terminal.draw(|f| draw(f, &shown, &history, &app, now, &clock))?;
                 drawn = Some(second);
             }
             let next_second = 1_000 - now.unix_ms % 1_000;
@@ -171,10 +174,12 @@ pub fn run(store: Arc<Store>) -> io::Result<()> {
             // 続けて届いた分は、描画1回にまとめる
             for event in iter::once(first).chain(input.try_iter().take(MAX_QUEUED)) {
                 match event? {
-                    Event::Key(key) if app.on_key(key, &store.snapshot()) == Action::Quit => {
+                    Event::Key(key) if app.on_key(key, &shown) == Action::Quit => {
                         return Ok(());
                     }
-                    Event::Resize(_, height) => app.terminal_height = height,
+                    Event::Resize(width, height) => {
+                        (app.terminal_width, app.terminal_height) = (width, height);
+                    }
                     _ => {}
                 }
             }
