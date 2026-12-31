@@ -88,6 +88,15 @@ impl MountTable {
 
     /// pathに至るマウントがすべてLocalかTmpfsならtrue。ファイルには触れない
     pub fn is_safe(&self, path: &Path) -> bool {
+        self.all_on_path(path, is_local)
+    }
+
+    /// sysfsの中を読む収集用。is_safeの条件に加えて、sysfsのマウントだけを通す
+    fn is_safe_for_sysfs(&self, path: &Path) -> bool {
+        self.all_on_path(path, |m| is_local(m) || m.fs_type == "sysfs")
+    }
+
+    fn all_on_path(&self, path: &Path, allowed: impl Fn(&Mount) -> bool) -> bool {
         // ".."は字面では行き先が分からないため、安全とみなさない
         if path.components().any(|c| c == Component::ParentDir) {
             return false;
@@ -97,9 +106,12 @@ impl MountTable {
             .iter()
             .filter(|m| path.starts_with(&m.path))
             .peekable();
-        on_path.peek().is_some()
-            && on_path.all(|m| matches!(m.kind, MountKind::Local | MountKind::Tmpfs))
+        on_path.peek().is_some() && on_path.all(allowed)
     }
+}
+
+fn is_local(m: &Mount) -> bool {
+    matches!(m.kind, MountKind::Local | MountKind::Tmpfs)
 }
 
 /// リンクならSome(リンク先)、それ以外の実体ならNone
@@ -120,6 +132,23 @@ pub fn resolve_local(
     mounts: &MountTable,
     probe: Probe<'_>,
 ) -> Result<PathBuf, Failure> {
+    resolve(path, &|p| mounts.is_safe(p), probe)
+}
+
+/// resolve_localと同じ手順で、sysfsも通す
+pub fn resolve_sysfs(
+    path: &Path,
+    mounts: &MountTable,
+    probe: Probe<'_>,
+) -> Result<PathBuf, Failure> {
+    resolve(path, &|p| mounts.is_safe_for_sysfs(p), probe)
+}
+
+fn resolve(
+    path: &Path,
+    is_safe: &dyn Fn(&Path) -> bool,
+    probe: Probe<'_>,
+) -> Result<PathBuf, Failure> {
     const UNVERIFIED: Failure = Failure::Definite(reason::UNVERIFIED);
     if !path.is_absolute() {
         return Err(UNVERIFIED);
@@ -136,7 +165,7 @@ pub fn resolve_local(
                 }
                 Component::Normal(name) => {
                     let next = resolved.join(name);
-                    if !mounts.is_safe(&next) {
+                    if !is_safe(&next) {
                         return Err(UNVERIFIED);
                     }
                     let Some(target) = probe(&next).map_err(|e| classify(&e))? else {
@@ -156,7 +185,7 @@ pub fn resolve_local(
                 _ => {}
             }
         }
-        return if mounts.is_safe(&resolved) {
+        return if is_safe(&resolved) {
             Ok(resolved)
         } else {
             Err(UNVERIFIED)

@@ -3,7 +3,10 @@ use aye::{
     collect::{gpu::*, resources::*, storage::*, *},
     model::*,
 };
-use std::{cell::RefCell, path::Path};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+};
 use support::*;
 
 #[test]
@@ -181,10 +184,7 @@ fn paths_are_resolved_without_touching_unsafe_mounts() {
 #[test]
 fn gpu_states_are_distinct() {
     let f = FakeRoot::new();
-    assert_eq!(
-        read_gpus(&f.roots(), at(0)).unwrap_err(),
-        Failure::Definite(reason::NO_GPU)
-    );
+    assert_eq!(gpus(&f).unwrap_err(), Failure::Definite(reason::NO_GPU));
     for (n, vendor, driver, busy) in [
         (0, "0x8086", "i915", None),
         (1, "0x1002", "amdgpu", Some("37\n")),
@@ -201,7 +201,7 @@ fn gpu_states_are_distinct() {
     }
     f.write("sys/class/drm/card0-DP-1/status", "connected\n");
     f.deny("sys/class/drm/card3/device/gpu_busy_percent");
-    let g = read_gpus(&f.roots(), at(0)).unwrap();
+    let g = gpus(&f).unwrap();
     assert_eq!(g[0].name, "Intel (i915)");
     assert_eq!(g[1].usage_percent.value, Some(37.0));
     let got: Vec<_> = g
@@ -419,4 +419,140 @@ fn fuseblk_is_listed_but_never_measured() {
         got[1],
         ("/win", Status::Unsupported, Some(reason::UNVERIFIED))
     );
+}
+
+fn gpus(f: &FakeRoot) -> Result<Vec<Gpu>, Failure> {
+    let t = MountTable::read(&f.roots()).unwrap();
+    read_gpus(&f.roots(), at(0), &t, &probe_link)
+}
+
+/// 実機と同じく、sysfsの中を相対リンクでたどる構成
+fn sysfs_card(f: &FakeRoot) {
+    let pci = "sys/devices/pci0000:00/0000:00:02.0";
+    f.write(&format!("{pci}/vendor"), "0x1002\n");
+    f.write(&format!("{pci}/uevent"), "DRIVER=amdgpu\n");
+    f.write(&format!("{pci}/gpu_busy_percent"), "37\n");
+    f.link(&format!("{pci}/drm/card1/device"), "../../../0000:00:02.0");
+    f.link(
+        "sys/class/drm/card1",
+        "../../devices/pci0000:00/0000:00:02.0/drm/card1",
+    );
+}
+
+fn mount(f: &FakeRoot, extra: &[(&str, &str)]) {
+    let mut table = MOUNTS.to_string();
+    for (n, (dir, fs)) in extra.iter().enumerate() {
+        table += &format!(
+            "{} 1 0:{} / {} rw - {fs} x rw\n",
+            n + 3,
+            n + 9,
+            f.path(dir).display()
+        );
+    }
+    f.write("proc/self/mountinfo", &table);
+}
+
+#[test]
+fn gpus_are_read_through_the_links_of_a_sysfs_mount() {
+    let f = FakeRoot::new();
+    sysfs_card(&f);
+    mount(&f, &[("sys", "sysfs")]);
+    let g = gpus(&f).unwrap();
+    assert_eq!(
+        (g[0].name.as_str(), g[0].usage_percent.value),
+        ("AMD (amdgpu)", Some(37.0))
+    );
+    // sysfsを通すのはGPUの収集だけ
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert!(!t.is_safe(&f.path("sys/class")));
+    assert_eq!(
+        resolve_local(&f.path("sys/class"), &t, &probe_link),
+        Err(Failure::Definite(reason::UNVERIFIED))
+    );
+}
+
+#[test]
+fn gpu_paths_on_unsafe_mounts_are_never_touched() {
+    const PCI: &str = "sys/devices/pci0000:00/0000:00:02.0";
+    for fs in ["nfs4", "autofs", "fuseblk", "proc", "mysteryfs"] {
+        // drm自体、deviceの実体、個々のファイルのリンク先
+        for case in ["drm", "device", "vendor", "gpu_busy_percent"] {
+            let f = FakeRoot::new();
+            sysfs_card(&f);
+            let at_dir = match case {
+                "drm" => "sys/class/drm".to_string(),
+                "device" => PCI.to_string(),
+                file => {
+                    f.write(
+                        "remote/file",
+                        if file == "vendor" { "0x1002" } else { "99" },
+                    );
+                    f.link(&format!("{PCI}/{file}"), f.path("remote/file"));
+                    "remote".to_string()
+                }
+            };
+            mount(&f, &[("sys", "sysfs"), (&at_dir, fs)]);
+            let t = MountTable::read(&f.roots()).unwrap();
+            let bad = f.path(&at_dir);
+            let touched = RefCell::new(Vec::new());
+            let got = read_gpus(&f.roots(), at(0), &t, &|p| {
+                if p.starts_with(&bad) {
+                    touched.borrow_mut().push(p.to_path_buf());
+                }
+                probe_link(p)
+            });
+            let unverified = (Status::Unavailable, Some(reason::UNVERIFIED));
+            if case == "drm" {
+                assert_eq!(
+                    got,
+                    Err(Failure::Definite(reason::UNVERIFIED)),
+                    "{fs} {case}"
+                );
+            } else {
+                let g = &got.unwrap()[0];
+                assert_eq!(
+                    (g.usage_percent.status, g.usage_percent.reason),
+                    unverified,
+                    "{fs} {case}"
+                );
+            }
+            assert_eq!(*touched.borrow(), Vec::<PathBuf>::new(), "{fs} {case}");
+        }
+    }
+}
+
+#[test]
+fn unreadable_vendor_is_unavailable_not_unsupported() {
+    let unsupported = (Status::Unsupported, Some(reason::NOT_SUPPORTED));
+    let unavailable = |why| (Status::Unavailable, Some(why));
+    for (case, want) in [
+        ("missing", unsupported),
+        ("other", unsupported),
+        ("denied", unavailable(reason::PERMISSION)),
+        ("garbage", unavailable(reason::INVALID)),
+        ("empty", unavailable(reason::INVALID)),
+        ("io", unavailable(reason::IO)),
+    ] {
+        let f = FakeRoot::new();
+        let device = "sys/class/drm/card0/device";
+        let vendor = format!("{device}/vendor");
+        f.write(&format!("{device}/uevent"), "DRIVER=x\n");
+        match case {
+            "missing" => {}
+            "other" => f.write(&vendor, "0x1af4\n"),
+            "garbage" => f.write(&vendor, "amd\n"),
+            "empty" => f.write(&vendor, ""),
+            "io" => f.write(&format!("{vendor}/dir"), ""),
+            _ => {
+                f.write(&vendor, "0x1002\n");
+                f.deny(&vendor);
+            }
+        }
+        let g = &gpus(&f).unwrap()[0];
+        assert_eq!(
+            (g.usage_percent.status, g.usage_percent.reason),
+            want,
+            "{case}"
+        );
+    }
 }

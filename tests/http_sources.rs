@@ -282,3 +282,40 @@ fn docker_candidates_must_be_on_safe_mounts() {
     );
     assert_eq!(*calls.borrow(), 0);
 }
+
+/// 応答を全部送った後、接続を閉じる直前に時計をclose_atへ進める
+fn close_after_full_response(close_at: u64) -> Result<Vec<u8>, Failure> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = Endpoint::Tcp(listener.local_addr().unwrap());
+    let clock = std::sync::Arc::new(FakeClock::default());
+    let server_clock = clock.clone();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        assert!(std::io::Read::read(&mut s, &mut request).unwrap() > 0);
+        std::io::Write::write_all(&mut s, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+            .unwrap();
+        // クライアントが受信を終え、EOFを待ち始めてから進める
+        std::thread::sleep(Duration::from_millis(100));
+        server_clock.set(at(close_at));
+    });
+    let got = get(
+        &ep,
+        Api::OllamaPs,
+        &Deadline::new(&*clock, Duration::from_secs(2)),
+    );
+    server.join().unwrap();
+    got
+}
+
+#[test]
+fn eof_after_the_deadline_is_a_timeout() {
+    assert_eq!(close_after_full_response(1_999), Ok(b"[]".to_vec()));
+    for late in [2_000, 60_000] {
+        assert_eq!(
+            close_after_full_response(late),
+            Err(Failure::Transient(reason::TIMEOUT)),
+            "{late}"
+        );
+    }
+}

@@ -61,7 +61,10 @@ pub fn get(ep: &Endpoint, api: Api, deadline: &Deadline<'_>) -> Result<Vec<u8>, 
     );
     let socket = connect_to(ep, deadline)?;
     send_all(&socket, request.as_bytes(), deadline)?;
-    parse_response(&receive_all(&socket, deadline)?)
+    let response = parse_response(&receive_all(&socket, deadline)?);
+    // 最後の受信(EOF)や解析が期限後になった応答は、成否を問わず使わない
+    deadline.remaining()?;
+    response
 }
 /// 接続が閉じるまでに届いた全バイトから、完全な本文だけを返す
 pub fn parse_response(raw: &[u8]) -> Result<Vec<u8>, Failure> {
@@ -121,7 +124,8 @@ fn wait(fd: &OwnedFd, flags: PollFlags, deadline: &Deadline<'_>) -> Result<(), F
         match poll(&mut [PollFd::new(fd, flags)], Some(&timeout)) {
             // 時間切れと中断は、残り時間を取り直す
             Ok(0) | Err(Errno::INTR) => {}
-            Ok(_) => return Ok(()),
+            // 待っている間に期限を過ぎていれば使わない。pollの時計はサスペンド中に進まない
+            Ok(_) => return deadline.remaining().map(drop),
             Err(e) => return Err(failure(e)),
         }
     }

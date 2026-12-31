@@ -228,3 +228,34 @@ fn unsafe_os_release_does_not_stop_other_collectors() {
         (Status::Ok, Status::Ok, Status::Ok)
     );
 }
+
+#[test]
+fn unsafe_sysfs_does_not_stop_other_collectors() {
+    let f = FakeRoot::new();
+    f.write("sys/class/drm/card0/device/vendor", "0x8086\n");
+    f.write(
+        "proc/self/mountinfo",
+        &format!(
+            "{MOUNTS}3 1 0:9 / {} rw - nfs4 x rw\n",
+            f.path("sys").display()
+        ),
+    );
+    let store = Store::start(config(&f, closed_port()));
+    store.wait_ready(Duration::from_secs(2));
+    let s = store.snapshot();
+    assert_eq!(
+        (s.gpus.status, s.gpus.reason),
+        (Status::Unavailable, Some(reason::UNVERIFIED))
+    );
+    assert_eq!(
+        (s.memory.status, s.agents.status, s.filesystems.status),
+        (Status::Ok, Status::Ok, Status::Ok)
+    );
+    let doctor = aye::cli::render(aye::cli::Command::Doctor, &s);
+    assert!(
+        doctor
+            .lines()
+            .any(|l| l.starts_with("gpus") && l.ends_with(reason::UNVERIFIED)),
+        "{doctor}"
+    );
+}

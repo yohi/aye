@@ -330,9 +330,10 @@ impl Collector<CpuMeter> {
             let memory = read_memory(roots);
             let load = read_load(roots);
             let uptime = read_uptime(roots);
-            let host =
-                MountTable::read(roots).and_then(|mounts| read_host(roots, &mounts, &probe_link));
-            let gpus = read_gpus(roots, now);
+            let mounts = MountTable::read(roots);
+            let mounts = mounts.as_ref().map_err(|e| *e);
+            let host = mounts.and_then(|mounts| read_host(roots, mounts, &probe_link));
+            let gpus = mounts.and_then(|mounts| read_gpus(roots, now, mounts, &probe_link));
             Box::new(move |state| {
                 let (s, h) = (&mut state.snapshot, &mut state.history);
                 if let Ok(Some(percent)) = cpu {
