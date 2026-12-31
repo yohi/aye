@@ -435,3 +435,29 @@ fn project_lookup_follows_safe_links_and_counts_a_linked_git() {
         );
     }
 }
+
+#[test]
+fn a_value_of_a_runtime_option_is_not_the_script() {
+    for (cmdline, found) in [
+        ("node\0--require\0/a/preload.cjs\0/a/bin/claude\0", true),
+        ("node\0-r\0/a/preload.cjs\0/a/bin/claude\0", true),
+        ("node\0--import\0tsx\0/a/bin/claude\0", true),
+        ("bun\0--preload\0/a/preload.ts\0/a/bin/claude\0", true),
+        ("node\0--require=/a/preload.cjs\0/a/bin/claude\0", true),
+        // 値がAgentの名前でも、スクリプトとはみなさない
+        ("node\0--title\0claude\0/a/server.js\0", false),
+        ("node\0--require\0/a/claude\0/a/server.js\0", false),
+        // 値を取らないオプションの次は、スクリプト
+        ("node\0--enable-source-maps\0/a/bin/claude\0", true),
+        ("node\0-c\0/a/bin/claude\0", true),
+    ] {
+        let f = FakeRoot::new();
+        f.proc(ProcSpec {
+            pid: 1,
+            exe: "/b/node",
+            cmdline,
+            ..Default::default()
+        });
+        assert_eq!(pids(&scan(&f)) == [1], found, "{cmdline:?}");
+    }
+}

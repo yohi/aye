@@ -280,12 +280,32 @@ fn native_kind(name: &[u8]) -> Option<AgentKind> {
         .map(|r| r.kind)
 }
 
+/// 次の引数を値として使う、nodeとbunのオプション。全部ではない
+const VALUE_OPTIONS: &[&[u8]] = &[
+    b"-r",
+    b"--require",
+    b"--import",
+    b"--preload",
+    b"--loader",
+    b"--experimental-loader",
+    b"-C",
+    b"--conditions",
+    b"--title",
+    b"--env-file",
+    b"--env-file-if-exists",
+    b"--cwd",
+];
+
 /// cmdlineの中身は外に出さず、種類だけを返す
 fn script_kind(cmdline: &[u8]) -> Option<AgentKind> {
-    let script = cmdline
-        .split(|&b| b == 0)
-        .skip(1)
-        .find(|a| !a.is_empty() && !a.starts_with(b"-"))?;
+    let mut is_value = false;
+    let script = cmdline.split(|&b| b == 0).skip(1).find(|a| {
+        if std::mem::take(&mut is_value) {
+            return false;
+        }
+        is_value = VALUE_OPTIONS.contains(a);
+        !a.is_empty() && !a.starts_with(b"-")
+    })?;
     let name = Path::new(OsStr::from_bytes(script)).file_name()?;
     RULES
         .iter()

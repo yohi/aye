@@ -103,8 +103,8 @@ aye doctor           取得元ごとの取得可否と理由
 Agentの検出:
 
 - 件数は対応ルールで観測できた数であり、全Agentの完全な検出を保証しません。`partial` が無くても見落としはあり得ます。
-- `bun run x`、`deno run x`、`node --require y x` の形で起動したAgentは検出しません。`partial` にも数えません。
-- `node --title codex app.js` のように、オプションの値がAgent名と一致すると、Agentとして数えることがあります。
+- `bun run x`、`deno run x` の形で起動したAgentは検出しません。`partial` にも数えません。
+- `--require y` のように値を別の引数で渡すオプションは、`--require`、`--title` など一部だけを認識します。ほかのオプションでは、値をスクリプト名とみなすため、Agentを見落としたり、誤って数えたりすることがあります。`partial` にも数えません。
 - プロセス名(`comm`)を変えている他ユーザーのAgentは、実行ファイル名を読めないため見落とすことがあります。この場合も `partial` になりません。
 - `/proc` に `hidepid` が設定されている場合と、マウント情報を読めず設定を確認できない場合は `partial` と表示し、0件でも「Agentなし」とは表示しません。PID名前空間など、ほかの理由で見えないプロセスは確認しないため、`partial` になりません。
 - AntigravityのIDE版は対象外です。
