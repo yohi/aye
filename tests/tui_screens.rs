@@ -268,3 +268,17 @@ fn long_mount_paths_do_not_hide_the_values() {
     let t = show(&on(Screen::System), &s, 44, 30);
     has(&t, &["100G", "ext4"]);
 }
+
+#[test]
+fn short_terminal_shows_every_model_line_instead_of_cloud() {
+    let s = snapshot();
+    let mut app = on(Screen::Llms);
+    app.selected = Some(0);
+    // 警告の行があるので、本文は高さから2を引いた行数
+    for h in [6, 7] {
+        let t = show(&app, &s, 44, h);
+        has(&t, &[">bge-m3", "quant F16", "vram 0B", "placement CPU"]);
+        assert!(!t.contains("CLOUD"), "{h}\n{t}");
+    }
+    has(&show(&app, &s, 44, 8), &["placement CPU", "CLOUD"]);
+}

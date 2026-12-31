@@ -115,9 +115,8 @@ pub(super) fn draw(
     let rows = agents.len() + models.len();
     let offset = match (selected, selected_y) {
         (Some(top), _) if rows == 0 => u16::try_from(top).map_or(hidden, |top| top.min(hidden)),
-        // 最後の行を選んだら末尾まで見せる。その下に選べる行が無く、ほかに見る方法が無いため
-        (Some(i), _) if i + 1 >= rows && models.is_empty() => hidden,
-        // 横並びではモデルの行がAGENTSの末尾より上にあるので、その行は隠さない
+        // 最後の行を選んだら末尾まで見せる。その下に選べる行が無く、ほかに見る方法が無いため。
+        // ただし選択行は隠さない。横並びではモデルの行がAGENTSの末尾より上にある
         (Some(i), Some(y)) if i + 1 >= rows => hidden.min(y),
         // 選択行と、その次の行までを見せる
         (_, Some(y)) => (y + 2).saturating_sub(area.height).min(hidden),

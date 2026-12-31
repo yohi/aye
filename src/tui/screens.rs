@@ -357,8 +357,9 @@ fn draw_llms(f: &mut Frame, area: Rect, s: &Snapshot, selected: Option<usize>) {
         None => local.push((missing(&s.ollama), None)),
     }
 
-    // CLOUDは、Localが長くても常に見えるようにする
-    let cloud_height = 2;
+    // CLOUDは、Localが長くても常に見えるようにする。
+    // ただし低い端末では省き、1件分の4行を見せる
+    let cloud_height = if area.height < 6 { 0 } else { 2 };
     let room = area.height.saturating_sub(cloud_height);
     let local_height = u16::try_from(local.len()).map_or(room, |n| n.min(room));
     let [local_area, _, cloud] = Layout::vertical([

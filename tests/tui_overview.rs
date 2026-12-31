@@ -246,3 +246,15 @@ fn selected_model_stays_visible_on_a_short_wide_terminal() {
     let t = show(&app, &s, 100, 6);
     assert!(t.contains(">bge-m3") || t.contains("> bge-m3"), "{t}");
 }
+
+#[test]
+fn last_agent_row_stays_visible_on_a_very_short_terminal() {
+    let mut s = snapshot();
+    s.ollama = Observed::ok(vec![], "ollama", at(0));
+    for h in [6, 7] {
+        let mut app = App::default();
+        press(&mut app, &s, &[Down; 29]);
+        let t = show(&app, &s, 44, h);
+        assert!(t.contains(">opencode"), "{h}\n{t}");
+    }
+}
