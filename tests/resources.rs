@@ -556,3 +556,29 @@ fn unreadable_vendor_is_unavailable_not_unsupported() {
         );
     }
 }
+
+#[test]
+fn cpu_without_a_model_name_is_named_by_its_ids() {
+    // ARM64の/proc/cpuinfoにはmodel nameが無い
+    for (ids, want) in [
+        (
+            "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU part\t: 0xd0b\n",
+            "ARM implementer 0x41 part 0xd0b",
+        ),
+        ("CPU part\t: 0xd0b\n", "ARM part 0xd0b"),
+        ("", "unknown"),
+    ] {
+        let f = FakeRoot::new();
+        f.write("etc/os-release", "PRETTY_NAME=\"Test OS\"\n");
+        f.write("proc/sys/kernel/osrelease", "6.1.0\n");
+        f.write("proc/sys/kernel/hostname", "box\n");
+        f.write(
+            "proc/cpuinfo",
+            &format!("processor\t: 0\nBogoMIPS\t: 50.00\n{ids}\nprocessor\t: 1\n{ids}"),
+        );
+        let r = f.roots();
+        let t = MountTable::read(&r).unwrap();
+        let h = read_host(&r, &t, &probe_link).unwrap();
+        assert_eq!((h.cpu_model.as_str(), h.cpu_count), (want, 2), "{ids:?}");
+    }
+}

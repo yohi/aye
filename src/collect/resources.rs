@@ -133,7 +133,24 @@ pub fn read_host(r: &Roots, mounts: &MountTable, probe: Probe<'_>) -> Result<Hos
             .filter(move |(k, _)| k.trim() == key)
             .map(|(_, v)| v.trim())
     };
-    let cpu_model = entries("model name").next().ok_or(INVALID)?.to_string();
+    // ARM64などにはmodel nameが無い。CPU名が無くても、ほかの項目は返す
+    let cpu_model = entries("model name")
+        .next()
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let ids: Vec<String> = [
+                ("implementer", entries("CPU implementer").next()),
+                ("part", entries("CPU part").next()),
+            ]
+            .into_iter()
+            .filter_map(|(label, id)| Some(format!("{label} {}", id?)))
+            .collect();
+            if ids.is_empty() {
+                "unknown".to_string()
+            } else {
+                format!("ARM {}", ids.join(" "))
+            }
+        });
     let cpu_count = entries("processor").count();
     if cpu_count == 0 {
         return Err(INVALID);
