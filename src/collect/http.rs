@@ -61,7 +61,7 @@ pub fn get(ep: &Endpoint, api: Api, deadline: &Deadline<'_>) -> Result<Vec<u8>, 
     );
     let socket = connect_to(ep, deadline)?;
     send_all(&socket, request.as_bytes(), deadline)?;
-    let response = parse_response(&receive_all(&socket, deadline)?);
+    let response = receive_all(&socket, deadline).and_then(|raw| parse_response(&raw));
     // 最後の受信(EOF)や解析が期限後になった応答は、成否を問わず使わない
     deadline.remaining()?;
     response
