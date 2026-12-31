@@ -330,7 +330,8 @@ impl Collector<CpuMeter> {
             let memory = read_memory(roots);
             let load = read_load(roots);
             let uptime = read_uptime(roots);
-            let host = read_host(roots);
+            let host =
+                MountTable::read(roots).and_then(|mounts| read_host(roots, &mounts, &probe_link));
             let gpus = read_gpus(roots, now);
             Box::new(move |state| {
                 let (s, h) = (&mut state.snapshot, &mut state.history);

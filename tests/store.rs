@@ -199,3 +199,32 @@ fn empty_environment_values_are_unset() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn unsafe_os_release_does_not_stop_other_collectors() {
+    let f = FakeRoot::new();
+    f.write("remote/os-release", "PRETTY_NAME=Remote\n");
+    f.link("etc/os-release", "../remote/os-release");
+    f.write(
+        "proc/self/mountinfo",
+        &format!(
+            "{MOUNTS}3 1 0:9 / {} rw - nfs4 x rw\n",
+            f.path("remote").display()
+        ),
+    );
+    f.proc(ProcSpec {
+        exe: "/b/claude",
+        ..Default::default()
+    });
+    let store = Store::start(config(&f, closed_port()));
+    store.wait_ready(Duration::from_secs(2));
+    let s = store.snapshot();
+    assert_eq!(
+        (s.host.status, s.host.reason),
+        (Status::Unavailable, Some(reason::UNVERIFIED))
+    );
+    assert_eq!(
+        (s.memory.status, s.agents.status, s.filesystems.status),
+        (Status::Ok, Status::Ok, Status::Ok)
+    );
+}

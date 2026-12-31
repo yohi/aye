@@ -1,4 +1,7 @@
-use super::{INVALID, Roots, read_text};
+use super::{
+    INVALID, Roots, read_text,
+    storage::{MountTable, Probe, resolve_local},
+};
 use crate::{
     clock::Stamp,
     model::{Failure, MAX_GAP_MS},
@@ -105,7 +108,8 @@ pub fn read_uptime(r: &Roots) -> Result<f64, Failure> {
     number(text.split_whitespace().next())
 }
 
-pub fn read_host(r: &Roots) -> Result<Host, Failure> {
+/// os-releaseは、安全なローカルの場所だと確かめられたときだけ読む。probeは本番ではprobe_linkを渡す
+pub fn read_host(r: &Roots, mounts: &MountTable, probe: Probe<'_>) -> Result<Host, Failure> {
     let line = |path: PathBuf| {
         let value = read_text(&path)?.trim().to_string();
         if value.is_empty() {
@@ -114,7 +118,8 @@ pub fn read_host(r: &Roots) -> Result<Host, Failure> {
             Ok(value)
         }
     };
-    let os = read_text(&r.etc.join("os-release"))?
+    let os_release = resolve_local(&r.etc.join("os-release"), mounts, probe)?;
+    let os = read_text(&os_release)?
         .lines()
         .find_map(|l| l.strip_prefix("PRETTY_NAME="))
         .map(|v| v.trim().trim_matches(['"', '\'']).to_string())

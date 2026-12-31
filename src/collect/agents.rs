@@ -1,7 +1,7 @@
 use super::{
     INVALID, Roots, classify,
     resources::read_uptime,
-    storage::{MountTable, Probe, probe_link},
+    storage::{MountTable, Probe, probe_link, resolve_local},
 };
 use crate::{
     clock::Stamp,
@@ -371,13 +371,21 @@ pub fn resolve_project(
     }
     // Noneは経路が無いことを表す
     let look = |p: &Path| {
-        if !mounts.is_safe(p) {
+        let (Some(parent), Some(last)) = (p.parent(), p.file_name()) else {
             return Err(UNVERIFIED);
-        }
-        match probe(p) {
+        };
+        // 途中のリンクは1段ずつ確かめて解決する。最後の名前はたどらない
+        let found = resolve_local(parent, mounts, probe).and_then(|dir| {
+            let p = dir.join(last);
+            if !mounts.is_safe(&p) {
+                return Err(UNVERIFIED);
+            }
+            probe(&p).map_err(|e| classify(&e))
+        });
+        match found {
             Ok(_) => Ok(Some(())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(classify(&e)),
+            Err(e) if e == Failure::Definite(reason::NOT_FOUND) => Ok(None),
+            Err(e) => Err(e),
         }
     };
     if deleted && look(cwd)?.is_none() {

@@ -252,11 +252,13 @@ fn project_resolution_uses_only_safe_paths() {
         resolve_project(Path::new(cwd), same_ns, Some(Path::new("/h")), &t, &|p| {
             calls.borrow_mut().push(p.into());
             match p.to_str().unwrap() {
-                "/h/app/.git" | "/h/odd (deleted)" => Ok(None),
+                "/h/app/.git" => Ok(None),
                 "/h/locked/.git" | "/h/hidden (deleted)" => {
                     Err(std::io::ErrorKind::PermissionDenied.into())
                 }
-                _ => Err(std::io::ErrorKind::NotFound.into()),
+                "/h/gone (deleted)" => Err(std::io::ErrorKind::NotFound.into()),
+                p if p.ends_with("/.git") => Err(std::io::ErrorKind::NotFound.into()),
+                _ => Ok(None),
             }
         })
     };
@@ -379,4 +381,57 @@ fn shebang_launcher_named_like_the_agent_is_not_counted_twice() {
         ..Default::default()
     });
     assert_eq!(pids(&scan(&f)), [11, 20]);
+}
+
+#[test]
+fn project_lookup_never_follows_links_into_unsafe_mounts() {
+    for fs in ["nfs4", "autofs", "fuseblk"] {
+        let f = FakeRoot::new();
+        f.write("remote/p/sub/file", "");
+        f.write("remote/p/.git/HEAD", "");
+        f.link("work/p", "../remote/p");
+        let remote = f.path("remote");
+        f.write(
+            "proc/self/mountinfo",
+            &format!("{MOUNTS}3 1 0:9 / {} rw - {fs} x rw\n", remote.display()),
+        );
+        let t = MountTable::read(&f.roots()).unwrap();
+        let touched = RefCell::new(Vec::new());
+        // 削除後に、祖先がリンクへ置き換わった場合も含む
+        for cwd in ["work/p/sub", "work/p/sub (deleted)", "work/p/gone/deeper"] {
+            let got = resolve_project(&f.path(cwd), true, None, &t, &|p| {
+                // リンクを経由する経路もremoteに届くため、実体の場所で判定する
+                let real = p.parent().and_then(|d| d.canonicalize().ok());
+                if p.starts_with(&remote) || real.is_some_and(|d| d.starts_with(&remote)) {
+                    touched.borrow_mut().push(p.to_path_buf());
+                }
+                probe_link(p)
+            });
+            assert_eq!(
+                got,
+                Err(Failure::Definite(reason::UNVERIFIED)),
+                "{fs} {cwd}"
+            );
+        }
+        assert_eq!(*touched.borrow(), Vec::<PathBuf>::new(), "{fs}");
+    }
+}
+
+#[test]
+fn project_lookup_follows_safe_links_and_counts_a_linked_git() {
+    let f = FakeRoot::new();
+    f.write("home/real/sub/file", "");
+    f.link("home/real/.git", "missing");
+    f.link("home/alias", "real");
+    let t = MountTable::read(&f.roots()).unwrap();
+    for (cwd, want) in [
+        ("home/alias/sub", Project::Repo("alias".into())),
+        ("home/alias/sub (deleted)", Project::Deleted),
+    ] {
+        assert_eq!(
+            resolve_project(&f.path(cwd), true, None, &t, &probe_link),
+            Ok(want),
+            "{cwd}"
+        );
+    }
 }

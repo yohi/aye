@@ -33,6 +33,8 @@ pub enum MountKind {
     Local,
     Tmpfs,
     Remote,
+    /// 一覧には載せるが、安全とは確かめられないため触れない
+    Unverified,
     Hidden,
 }
 
@@ -187,18 +189,18 @@ pub fn read_filesystems(
     let mut devices = HashSet::new();
     t.mounts
         .iter()
-        .filter(|m| matches!(m.kind, MountKind::Local | MountKind::Remote))
+        .filter(|m| m.kind != MountKind::Hidden && m.kind != MountKind::Tmpfs)
         .filter(|m| devices.insert(m.device.as_str()))
         .map(|m| Filesystem {
             mount: m.path.to_string_lossy().into_owned(),
             fs_type: m.fs_type.clone(),
             usage: if m.kind == MountKind::Local && t.is_safe(&m.path) {
                 Observed::from_result(measure(&m.path), SOURCE, now)
-            } else if m.kind == MountKind::Local {
-                // リモートとは限らない。automountの下のローカルディスクなど
-                Observed::unsupported(SOURCE, reason::UNVERIFIED)
-            } else {
+            } else if m.kind == MountKind::Remote {
                 Observed::unsupported(SOURCE, reason::REMOTE)
+            } else {
+                // リモートとは限らない。fuseblkや、automountの下のローカルディスクなど
+                Observed::unsupported(SOURCE, reason::UNVERIFIED)
             },
         })
         .collect()
@@ -207,7 +209,9 @@ pub fn read_filesystems(
 fn kind_of(fs_type: &str) -> MountKind {
     match fs_type {
         "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "zfs" | "f2fs" | "vfat" | "exfat" | "ntfs"
-        | "ntfs3" | "fuseblk" => MountKind::Local,
+        | "ntfs3" => MountKind::Local,
+        // 実体は任意のFUSEプログラムで、通信しないことを確かめられない
+        "fuseblk" => MountKind::Unverified,
         "tmpfs" => MountKind::Tmpfs,
         "nfs" | "nfs4" | "cifs" | "smb3" | "ceph" | "9p" | "fuse.sshfs" => MountKind::Remote,
         _ => MountKind::Hidden,

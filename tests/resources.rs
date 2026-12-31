@@ -232,7 +232,8 @@ fn host_load_and_uptime_are_read_from_their_files() {
     );
     f.write("proc/loadavg", "0.50 1.25 2.00 1/100 42\n");
     let r = f.roots();
-    let h = read_host(&r).unwrap();
+    let t = MountTable::read(&r).unwrap();
+    let h = read_host(&r, &t, &probe_link).unwrap();
     assert_eq!(
         (
             h.os.as_str(),
@@ -317,5 +318,105 @@ fn local_disk_below_an_automount_is_unverified_not_remote() {
             ("/auto/usb", Some(reason::UNVERIFIED)),
             ("/auto/nas", Some(reason::REMOTE)),
         ]
+    );
+}
+
+/// remoteをfsのマウントにし、そこへのProbeを記録しながらread_hostを呼ぶ
+fn host_with_mount(f: &FakeRoot, at_dir: &str, fs: &str) -> (Result<Host, Failure>, bool) {
+    f.write("proc/sys/kernel/osrelease", "6.1.0\n");
+    f.write("proc/sys/kernel/hostname", "box\n");
+    f.write("proc/cpuinfo", "processor\t: 0\nmodel name\t: Test CPU\n");
+    let mounted = f.path(at_dir);
+    f.write(
+        "proc/self/mountinfo",
+        &format!("{MOUNTS}3 1 0:9 / {} rw - {fs} x rw\n", mounted.display()),
+    );
+    let t = MountTable::read(&f.roots()).unwrap();
+    let touched = RefCell::new(false);
+    let host = read_host(&f.roots(), &t, &|p| {
+        if p.starts_with(&mounted) {
+            *touched.borrow_mut() = true;
+        }
+        probe_link(p)
+    });
+    (host, touched.into_inner())
+}
+
+#[test]
+fn os_release_is_read_through_links_on_safe_mounts() {
+    let f = FakeRoot::new();
+    f.write("usr/lib/os-release", "PRETTY_NAME=\"Test OS 1\"\n");
+    f.link("etc/os-release", "../usr/lib/os-release");
+    let (host, _) = host_with_mount(&f, "usr", "ext4");
+    assert_eq!(host.unwrap().os, "Test OS 1");
+}
+
+#[test]
+fn os_release_is_never_read_from_unsafe_mounts() {
+    for fs in ["nfs4", "cifs", "autofs", "fuseblk", "mysteryfs"] {
+        // /etc自体、リンク先、途中のディレクトリリンクの先
+        for case in ["etc", "target", "intermediate"] {
+            let f = FakeRoot::new();
+            f.write("remote/os-release", "PRETTY_NAME=Remote\n");
+            let at_dir = match case {
+                "etc" => {
+                    f.write("etc/os-release", "PRETTY_NAME=Remote\n");
+                    "etc"
+                }
+                "target" => {
+                    f.link("etc/os-release", "../remote/os-release");
+                    "remote"
+                }
+                _ => {
+                    f.link("usr", "remote");
+                    f.link("etc/os-release", "../usr/os-release");
+                    "remote"
+                }
+            };
+            let got = host_with_mount(&f, at_dir, fs);
+            assert_eq!(
+                got,
+                (Err(Failure::Definite(reason::UNVERIFIED)), false),
+                "{fs} {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn os_release_failures_keep_their_reason() {
+    let f = FakeRoot::new();
+    assert_eq!(
+        host_with_mount(&f, "remote", "nfs4").0,
+        Err(Failure::Definite(reason::NOT_FOUND))
+    );
+    f.write("etc/os-release", "PRETTY_NAME=X\n");
+    f.deny("etc/os-release");
+    assert_eq!(
+        host_with_mount(&f, "remote", "nfs4").0,
+        Err(Failure::Definite(reason::PERMISSION))
+    );
+}
+
+#[test]
+fn fuseblk_is_listed_but_never_measured() {
+    let f = FakeRoot::new();
+    f.write(
+        "proc/self/mountinfo",
+        "1 0 8:1 / / rw - ext4 a rw\n2 1 8:2 / /win rw - fuseblk b rw\n",
+    );
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert!(!t.is_safe(Path::new("/win/x")));
+    let list = read_filesystems(&t, at(0), &|p: &Path| {
+        assert_eq!(p, Path::new("/"));
+        Err(Failure::Definite(reason::IO))
+    });
+    let got: Vec<_> = list
+        .iter()
+        .map(|f| (f.mount.as_str(), f.usage.status, f.usage.reason))
+        .collect();
+    assert_eq!(
+        got[1],
+        ("/win", Status::Unsupported, Some(reason::UNVERIFIED))
     );
 }
