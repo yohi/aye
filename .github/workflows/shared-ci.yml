@@ -2,10 +2,11 @@
 name: Shared CI
 'on':
   push:
-    branches: &id001
+    branches:
     - master
   pull_request:
-    branches: *id001
+    branches:
+    - master
 permissions:
   contents: read
 jobs:
