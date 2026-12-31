@@ -1,0 +1,584 @@
+mod support;
+use aye::{
+    collect::{gpu::*, resources::*, storage::*, *},
+    model::*,
+};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+};
+use support::*;
+
+#[test]
+fn cpu_uses_delta_and_does_not_double_count_guest() {
+    let f = FakeRoot::new();
+    f.write("proc/stat", "cpu 100 0 100 700 100 0 0 0 50 0\n");
+    let a = read_cpu_times(&f.roots()).unwrap();
+    assert_eq!((a.total, a.idle), (1000, 800));
+    let mut m = CpuMeter::default();
+    assert_eq!(m.observe(a, at(0)), None);
+    assert_eq!(
+        m.observe(
+            CpuTimes {
+                total: 1100,
+                idle: 875
+            },
+            at(2_000)
+        ),
+        Some(25.0)
+    );
+    assert_eq!(
+        m.observe(
+            CpuTimes {
+                total: 1100,
+                idle: 875
+            },
+            at(4_000)
+        ),
+        None
+    );
+}
+
+#[test]
+fn cpu_restarts_after_a_gap() {
+    let mut m = CpuMeter::default();
+    m.observe(CpuTimes { total: 0, idle: 0 }, at(0));
+    assert_eq!(
+        m.observe(
+            CpuTimes {
+                total: 100,
+                idle: 0
+            },
+            at(6_001)
+        ),
+        None
+    );
+    assert_eq!(
+        m.observe(
+            CpuTimes {
+                total: 200,
+                idle: 50
+            },
+            at(8_001)
+        ),
+        Some(50.0)
+    );
+}
+
+#[test]
+fn memory_is_total_minus_available() {
+    let f = FakeRoot::new();
+    f.write("proc/meminfo", "MemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: 400 kB\nSwapTotal: 10 kB\nSwapFree: 4 kB\n");
+    let m = read_memory(&f.roots()).unwrap();
+    assert_eq!((m.total, m.used, m.swap_used), (1_024_000, 614_400, 6_144));
+}
+
+#[test]
+fn broken_files_are_failures_not_zero() {
+    let f = FakeRoot::new();
+    f.write("proc/stat", "garbage");
+    f.write("proc/meminfo", "MemTotal: 1000 kB\n");
+    assert_eq!(
+        read_cpu_times(&f.roots()).unwrap_err(),
+        Failure::Definite(reason::INVALID)
+    );
+    assert_eq!(
+        read_memory(&f.roots()).unwrap_err(),
+        Failure::Definite(reason::INVALID)
+    );
+}
+
+#[test]
+fn only_safe_local_mounts_are_measured() {
+    let f = FakeRoot::new();
+    f.write(
+        "proc/self/mountinfo",
+        "\
+1 0 8:1 / / rw - ext4 /dev/a rw
+2 1 0:5 / /proc rw - proc proc rw,hidepid=invisible
+3 1 8:1 /x /bind rw - ext4 /dev/a rw
+4 1 0:9 / /mnt/my\\040nas rw shared:1 - nfs4 h:/e rw
+5 4 8:2 / /mnt/my\\040nas/usb rw - ext4 /dev/b rw
+6 1 0:10 / /auto rw - autofs systemd-1 rw
+7 1 0:11 / /tmp rw - tmpfs tmpfs rw
+",
+    );
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert_eq!(t.proc_hides_pids, Some(true));
+    let calls = RefCell::new(vec![]);
+    let fs = read_filesystems(&t, at(0), &|p: &Path| {
+        calls.borrow_mut().push(p.to_path_buf());
+        Ok(DiskUsage {
+            total: 10,
+            used: 4,
+            percent: 40.0,
+        })
+    });
+    assert_eq!(*calls.borrow(), [Path::new("/")]);
+    let got: Vec<_> = fs
+        .iter()
+        .map(|f| (f.mount.as_str(), f.usage.status))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("/", Status::Ok),
+            ("/mnt/my nas", Status::Unsupported),
+            ("/mnt/my nas/usb", Status::Unsupported)
+        ]
+    );
+    for (path, safe) in [
+        ("/srv/a", true),
+        ("/tmp/a", true),
+        ("/auto/a", false),
+        ("/mnt/my nas/usb/a", false),
+        ("/automatic", true),
+    ] {
+        assert_eq!(t.is_safe(Path::new(path)), safe, "{path}");
+    }
+}
+
+#[test]
+fn paths_are_resolved_without_touching_unsafe_mounts() {
+    let f = FakeRoot::new();
+    f.write("proc/self/mountinfo", "1 0 8:1 / / rw - ext4 a rw\n2 1 0:7 / /run rw - tmpfs t rw\n3 1 0:9 / /nas rw - nfs4 h:/ rw\n4 1 0:8 / /auto rw - autofs x rw\n");
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert_eq!(t.proc_hides_pids, None);
+    let calls = RefCell::new(Vec::<String>::new());
+    let get = |p: &str| {
+        calls.borrow_mut().clear();
+        let r = resolve_local(Path::new(p), &t, &|p| {
+            let p = p.to_str().unwrap();
+            calls.borrow_mut().push(p.into());
+            match p {
+                "/var/run" => Ok(Some("../run".into())),
+                "/abs" => Ok(Some("/run".into())),
+                "/far" => Ok(Some("/nas/x".into())),
+                "/loop" => Ok(Some("/loop".into())),
+                "/locked/s" => Err(std::io::ErrorKind::PermissionDenied.into()),
+                "/none" => Err(std::io::ErrorKind::NotFound.into()),
+                _ => Ok(None),
+            }
+        });
+        (r, calls.borrow().clone())
+    };
+    let unsafe_path = Err(Failure::Definite(reason::UNVERIFIED));
+    assert_eq!(get("/var/run/d.sock").0, Ok("/run/d.sock".into()));
+    assert_eq!(get("/abs/d.sock").0, Ok("/run/d.sock".into()));
+    assert_eq!(get("/nas/d.sock"), (unsafe_path.clone(), vec![]));
+    assert_eq!(get("/auto/d.sock"), (unsafe_path.clone(), vec![]));
+    assert_eq!(
+        get("/far/d.sock"),
+        (unsafe_path.clone(), vec!["/far".to_string()])
+    );
+    assert_eq!(get("/loop/d.sock").0, unsafe_path);
+    assert_eq!(get("run/d.sock"), (unsafe_path, vec![]));
+    assert_eq!(
+        get("/locked/s").0,
+        Err(Failure::Definite(reason::PERMISSION))
+    );
+    assert_eq!(get("/none").0, Err(Failure::Definite(reason::NOT_FOUND)));
+    assert!(!MountTable::default().is_safe(Path::new("/")));
+}
+
+#[test]
+fn gpu_states_are_distinct() {
+    let f = FakeRoot::new();
+    assert_eq!(gpus(&f).unwrap_err(), Failure::Definite(reason::NO_GPU));
+    for (n, vendor, driver, busy) in [
+        (0, "0x8086", "i915", None),
+        (1, "0x1002", "amdgpu", Some("37\n")),
+        (2, "0x1002", "amdgpu", None),
+        (3, "0x1002", "amdgpu", Some("1\n")),
+        (4, "0x1002", "amdgpu", Some("bad")),
+    ] {
+        let d = format!("sys/class/drm/card{n}/device");
+        f.write(&format!("{d}/vendor"), vendor);
+        f.write(&format!("{d}/uevent"), &format!("DRIVER={driver}\n"));
+        if let Some(b) = busy {
+            f.write(&format!("{d}/gpu_busy_percent"), b);
+        }
+    }
+    f.write("sys/class/drm/card0-DP-1/status", "connected\n");
+    f.deny("sys/class/drm/card3/device/gpu_busy_percent");
+    let g = gpus(&f).unwrap();
+    assert_eq!(g[0].name, "Intel (i915)");
+    assert_eq!(g[1].usage_percent.value, Some(37.0));
+    let got: Vec<_> = g
+        .iter()
+        .map(|g| (g.usage_percent.status, g.usage_percent.reason))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Status::Unsupported, Some(reason::NOT_SUPPORTED)),
+            (Status::Ok, None),
+            (Status::Unsupported, Some(reason::NOT_SUPPORTED)),
+            (Status::Unavailable, Some(reason::PERMISSION)),
+            (Status::Unavailable, Some(reason::INVALID)),
+        ]
+    );
+}
+
+#[test]
+fn host_load_and_uptime_are_read_from_their_files() {
+    let f = FakeRoot::new();
+    f.write("etc/os-release", "NAME=X\nPRETTY_NAME=\"Test OS 1\"\n");
+    f.write("proc/sys/kernel/osrelease", "6.1.0\n");
+    f.write("proc/sys/kernel/hostname", "box\n");
+    f.write(
+        "proc/cpuinfo",
+        "processor\t: 0\nmodel name\t: Test CPU\n\nprocessor\t: 1\nmodel name\t: Test CPU\n",
+    );
+    f.write("proc/loadavg", "0.50 1.25 2.00 1/100 42\n");
+    let r = f.roots();
+    let t = MountTable::read(&r).unwrap();
+    let h = read_host(&r, &t, &probe_link).unwrap();
+    assert_eq!(
+        (
+            h.os.as_str(),
+            h.kernel.as_str(),
+            h.hostname.as_str(),
+            h.cpu_model.as_str(),
+            h.cpu_count
+        ),
+        ("Test OS 1", "6.1.0", "box", "Test CPU", 2)
+    );
+    assert_eq!(read_load(&r).unwrap(), [0.5, 1.25, 2.0]);
+    assert_eq!(read_uptime(&r).unwrap(), 1000.0);
+    assert_eq!(
+        read_memory(&r).unwrap_err(),
+        Failure::Definite(reason::NOT_FOUND)
+    );
+}
+
+#[test]
+fn io_errors_are_classified_without_details() {
+    use std::io::ErrorKind as K;
+    for (kind, want) in [
+        (K::TimedOut, Failure::Transient(reason::TIMEOUT)),
+        (K::WouldBlock, Failure::Transient(reason::TIMEOUT)),
+        (K::Interrupted, Failure::Transient(reason::TIMEOUT)),
+        (K::ConnectionReset, Failure::Transient(reason::INCOMPLETE)),
+        (K::BrokenPipe, Failure::Transient(reason::INCOMPLETE)),
+        (K::UnexpectedEof, Failure::Transient(reason::INCOMPLETE)),
+        (K::NotFound, Failure::Definite(reason::NOT_FOUND)),
+        (K::PermissionDenied, Failure::Definite(reason::PERMISSION)),
+        (K::ConnectionRefused, Failure::Definite(reason::REFUSED)),
+        (K::Other, Failure::Definite(reason::IO)),
+    ] {
+        assert_eq!(classify(&kind.into()), want, "{kind:?}");
+    }
+    assert_eq!(Roots::system().proc, Path::new("/proc"));
+}
+
+#[test]
+fn links_and_capacity_are_read_from_the_real_filesystem() {
+    let f = FakeRoot::new();
+    f.write("home/file", "x");
+    f.link("home/link", "file");
+    assert_eq!(
+        probe_link(&f.path("home/link")).unwrap(),
+        Some("file".into())
+    );
+    assert_eq!(probe_link(&f.path("home/file")).unwrap(), None);
+    let u = statvfs(&f.path("home")).unwrap();
+    assert!(u.total > 0 && u.used <= u.total && (0.0..=100.0).contains(&u.percent));
+    assert_eq!(
+        statvfs(&f.path("none")).unwrap_err(),
+        Failure::Definite(reason::NOT_FOUND)
+    );
+}
+
+#[test]
+fn local_disk_below_an_automount_is_unverified_not_remote() {
+    let f = FakeRoot::new();
+    f.write(
+        "proc/self/mountinfo",
+        "\
+1 0 8:1 / / rw - ext4 /dev/a rw
+2 1 0:10 / /auto rw - autofs systemd-1 rw
+3 2 8:2 / /auto/usb rw - ext4 /dev/b rw
+4 2 0:11 / /auto/nas rw - nfs4 h:/e rw
+",
+    );
+    let t = MountTable::read(&f.roots()).unwrap();
+    let fs = read_filesystems(&t, at(0), &|p: &Path| {
+        assert_eq!(p, Path::new("/"));
+        Err(Failure::Definite(reason::IO))
+    });
+    let got: Vec<_> = fs
+        .iter()
+        .map(|f| (f.mount.as_str(), f.usage.reason))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("/", Some(reason::IO)),
+            ("/auto/usb", Some(reason::UNVERIFIED)),
+            ("/auto/nas", Some(reason::REMOTE)),
+        ]
+    );
+}
+
+/// remoteをfsのマウントにし、そこへのProbeを記録しながらread_hostを呼ぶ
+fn host_with_mount(f: &FakeRoot, at_dir: &str, fs: &str) -> (Result<Host, Failure>, bool) {
+    f.write("proc/sys/kernel/osrelease", "6.1.0\n");
+    f.write("proc/sys/kernel/hostname", "box\n");
+    f.write("proc/cpuinfo", "processor\t: 0\nmodel name\t: Test CPU\n");
+    let mounted = f.path(at_dir);
+    f.write(
+        "proc/self/mountinfo",
+        &format!("{MOUNTS}3 1 0:9 / {} rw - {fs} x rw\n", mounted.display()),
+    );
+    let t = MountTable::read(&f.roots()).unwrap();
+    let touched = RefCell::new(false);
+    let host = read_host(&f.roots(), &t, &|p| {
+        if p.starts_with(&mounted) {
+            *touched.borrow_mut() = true;
+        }
+        probe_link(p)
+    });
+    (host, touched.into_inner())
+}
+
+#[test]
+fn os_release_is_read_through_links_on_safe_mounts() {
+    let f = FakeRoot::new();
+    f.write("usr/lib/os-release", "PRETTY_NAME=\"Test OS 1\"\n");
+    f.link("etc/os-release", "../usr/lib/os-release");
+    let (host, _) = host_with_mount(&f, "usr", "ext4");
+    assert_eq!(host.unwrap().os, "Test OS 1");
+}
+
+#[test]
+fn os_release_is_never_read_from_unsafe_mounts() {
+    for fs in ["nfs4", "cifs", "autofs", "fuseblk", "mysteryfs"] {
+        // /etc自体、リンク先、途中のディレクトリリンクの先
+        for case in ["etc", "target", "intermediate"] {
+            let f = FakeRoot::new();
+            f.write("remote/os-release", "PRETTY_NAME=Remote\n");
+            let at_dir = match case {
+                "etc" => {
+                    f.write("etc/os-release", "PRETTY_NAME=Remote\n");
+                    "etc"
+                }
+                "target" => {
+                    f.link("etc/os-release", "../remote/os-release");
+                    "remote"
+                }
+                _ => {
+                    f.link("usr", "remote");
+                    f.link("etc/os-release", "../usr/os-release");
+                    "remote"
+                }
+            };
+            let got = host_with_mount(&f, at_dir, fs);
+            assert_eq!(
+                got,
+                (Err(Failure::Definite(reason::UNVERIFIED)), false),
+                "{fs} {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn os_release_failures_keep_their_reason() {
+    let f = FakeRoot::new();
+    assert_eq!(
+        host_with_mount(&f, "remote", "nfs4").0,
+        Err(Failure::Definite(reason::NOT_FOUND))
+    );
+    f.write("etc/os-release", "PRETTY_NAME=X\n");
+    f.deny("etc/os-release");
+    assert_eq!(
+        host_with_mount(&f, "remote", "nfs4").0,
+        Err(Failure::Definite(reason::PERMISSION))
+    );
+}
+
+#[test]
+fn fuseblk_is_listed_but_never_measured() {
+    let f = FakeRoot::new();
+    f.write(
+        "proc/self/mountinfo",
+        "1 0 8:1 / / rw - ext4 a rw\n2 1 8:2 / /win rw - fuseblk b rw\n",
+    );
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert!(!t.is_safe(Path::new("/win/x")));
+    let list = read_filesystems(&t, at(0), &|p: &Path| {
+        assert_eq!(p, Path::new("/"));
+        Err(Failure::Definite(reason::IO))
+    });
+    let got: Vec<_> = list
+        .iter()
+        .map(|f| (f.mount.as_str(), f.usage.status, f.usage.reason))
+        .collect();
+    assert_eq!(
+        got[1],
+        ("/win", Status::Unsupported, Some(reason::UNVERIFIED))
+    );
+}
+
+fn gpus(f: &FakeRoot) -> Result<Vec<Gpu>, Failure> {
+    let t = MountTable::read(&f.roots()).unwrap();
+    read_gpus(&f.roots(), at(0), &t, &probe_link)
+}
+
+/// 実機と同じく、sysfsの中を相対リンクでたどる構成
+fn sysfs_card(f: &FakeRoot) {
+    let pci = "sys/devices/pci0000:00/0000:00:02.0";
+    f.write(&format!("{pci}/vendor"), "0x1002\n");
+    f.write(&format!("{pci}/uevent"), "DRIVER=amdgpu\n");
+    f.write(&format!("{pci}/gpu_busy_percent"), "37\n");
+    f.link(&format!("{pci}/drm/card1/device"), "../../../0000:00:02.0");
+    f.link(
+        "sys/class/drm/card1",
+        "../../devices/pci0000:00/0000:00:02.0/drm/card1",
+    );
+}
+
+fn mount(f: &FakeRoot, extra: &[(&str, &str)]) {
+    let mut table = MOUNTS.to_string();
+    for (n, (dir, fs)) in extra.iter().enumerate() {
+        table += &format!(
+            "{} 1 0:{} / {} rw - {fs} x rw\n",
+            n + 3,
+            n + 9,
+            f.path(dir).display()
+        );
+    }
+    f.write("proc/self/mountinfo", &table);
+}
+
+#[test]
+fn gpus_are_read_through_the_links_of_a_sysfs_mount() {
+    let f = FakeRoot::new();
+    sysfs_card(&f);
+    mount(&f, &[("sys", "sysfs")]);
+    let g = gpus(&f).unwrap();
+    assert_eq!(
+        (g[0].name.as_str(), g[0].usage_percent.value),
+        ("AMD (amdgpu)", Some(37.0))
+    );
+    // sysfsを通すのはGPUの収集だけ
+    let t = MountTable::read(&f.roots()).unwrap();
+    assert!(!t.is_safe(&f.path("sys/class")));
+    assert_eq!(
+        resolve_local(&f.path("sys/class"), &t, &probe_link),
+        Err(Failure::Definite(reason::UNVERIFIED))
+    );
+}
+
+#[test]
+fn gpu_paths_on_unsafe_mounts_are_never_touched() {
+    const PCI: &str = "sys/devices/pci0000:00/0000:00:02.0";
+    for fs in ["nfs4", "autofs", "fuseblk", "proc", "mysteryfs"] {
+        // drm自体、deviceの実体、個々のファイルのリンク先
+        for case in ["drm", "device", "vendor", "gpu_busy_percent"] {
+            let f = FakeRoot::new();
+            sysfs_card(&f);
+            let at_dir = match case {
+                "drm" => "sys/class/drm".to_string(),
+                "device" => PCI.to_string(),
+                file => {
+                    f.write(
+                        "remote/file",
+                        if file == "vendor" { "0x1002" } else { "99" },
+                    );
+                    f.link(&format!("{PCI}/{file}"), f.path("remote/file"));
+                    "remote".to_string()
+                }
+            };
+            mount(&f, &[("sys", "sysfs"), (&at_dir, fs)]);
+            let t = MountTable::read(&f.roots()).unwrap();
+            let bad = f.path(&at_dir);
+            let touched = RefCell::new(Vec::new());
+            let got = read_gpus(&f.roots(), at(0), &t, &|p| {
+                if p.starts_with(&bad) {
+                    touched.borrow_mut().push(p.to_path_buf());
+                }
+                probe_link(p)
+            });
+            let unverified = (Status::Unavailable, Some(reason::UNVERIFIED));
+            if case == "drm" {
+                assert_eq!(
+                    got,
+                    Err(Failure::Definite(reason::UNVERIFIED)),
+                    "{fs} {case}"
+                );
+            } else {
+                let g = &got.unwrap()[0];
+                assert_eq!(
+                    (g.usage_percent.status, g.usage_percent.reason),
+                    unverified,
+                    "{fs} {case}"
+                );
+            }
+            assert_eq!(*touched.borrow(), Vec::<PathBuf>::new(), "{fs} {case}");
+        }
+    }
+}
+
+#[test]
+fn unreadable_vendor_is_unavailable_not_unsupported() {
+    let unsupported = (Status::Unsupported, Some(reason::NOT_SUPPORTED));
+    let unavailable = |why| (Status::Unavailable, Some(why));
+    for (case, want) in [
+        ("missing", unsupported),
+        ("other", unsupported),
+        ("denied", unavailable(reason::PERMISSION)),
+        ("garbage", unavailable(reason::INVALID)),
+        ("empty", unavailable(reason::INVALID)),
+        ("io", unavailable(reason::IO)),
+    ] {
+        let f = FakeRoot::new();
+        let device = "sys/class/drm/card0/device";
+        let vendor = format!("{device}/vendor");
+        f.write(&format!("{device}/uevent"), "DRIVER=x\n");
+        match case {
+            "missing" => {}
+            "other" => f.write(&vendor, "0x1af4\n"),
+            "garbage" => f.write(&vendor, "amd\n"),
+            "empty" => f.write(&vendor, ""),
+            "io" => f.write(&format!("{vendor}/dir"), ""),
+            _ => {
+                f.write(&vendor, "0x1002\n");
+                f.deny(&vendor);
+            }
+        }
+        let g = &gpus(&f).unwrap()[0];
+        assert_eq!(
+            (g.usage_percent.status, g.usage_percent.reason),
+            want,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn cpu_without_a_model_name_is_named_by_its_ids() {
+    // ARM64の/proc/cpuinfoにはmodel nameが無い
+    for (ids, want) in [
+        (
+            "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU part\t: 0xd0b\n",
+            "ARM implementer 0x41 part 0xd0b",
+        ),
+        ("CPU part\t: 0xd0b\n", "ARM part 0xd0b"),
+        ("", "unknown"),
+    ] {
+        let f = FakeRoot::new();
+        f.write("etc/os-release", "PRETTY_NAME=\"Test OS\"\n");
+        f.write("proc/sys/kernel/osrelease", "6.1.0\n");
+        f.write("proc/sys/kernel/hostname", "box\n");
+        f.write(
+            "proc/cpuinfo",
+            &format!("processor\t: 0\nBogoMIPS\t: 50.00\n{ids}\nprocessor\t: 1\n{ids}"),
+        );
+        let r = f.roots();
+        let t = MountTable::read(&r).unwrap();
+        let h = read_host(&r, &t, &probe_link).unwrap();
+        assert_eq!((h.cpu_model.as_str(), h.cpu_count), (want, 2), "{ids:?}");
+    }
+}
