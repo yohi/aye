@@ -106,10 +106,7 @@ impl MountTable {
             .iter()
             .filter(|m| path.starts_with(&m.path))
             .max_by_key(|m| m.path.as_os_str().len())?;
-        self.mounts
-            .iter()
-            .find(|m| m.id == id && m.path == nearest.path)
-            .map(|m| m.path.as_path())
+        (nearest.id == id).then_some(nearest.path.as_path())
     }
 
     /// sysfsの中を読む収集用。is_safeの条件に加えて、sysfsのマウントだけを通す
@@ -300,4 +297,38 @@ fn unescape(field: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_mount_rejects_a_hidden_mount_at_the_visible_mount_path() {
+        let table = MountTable {
+            mounts: vec![
+                Mount {
+                    id: 10,
+                    path: PathBuf::from("/work"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/old".into(),
+                },
+                Mount {
+                    id: 11,
+                    path: PathBuf::from("/work"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/new".into(),
+                },
+            ],
+            proc_hides_pids: None,
+        };
+
+        assert_eq!(table.verified_mount(Path::new("/work/project"), 10), None);
+        assert_eq!(
+            table.verified_mount(Path::new("/work/project"), 11),
+            Some(Path::new("/work"))
+        );
+    }
 }
