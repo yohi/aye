@@ -980,10 +980,37 @@ fn an_unidentified_package_leaves_no_complete_total() {
 }
 
 #[test]
-fn an_unidentified_zone_that_is_never_added_does_not_hide_the_total() {
-    // a subzone is inside its package, and mmio repeats the package
-    for id in ["intel-rapl:0:0", "intel-rapl-mmio:0"] {
+fn an_unidentified_top_level_mmio_zone_leaves_no_complete_total() {
+    // its name is the only thing that could show it repeats a known package
+    let total = total_with("intel-rapl-mmio:1", "package-1", |f, name| f.deny(name));
+    assert_eq!(
+        (total.status, total.value, total.reason),
+        (Status::Unavailable, None, Some(reason::PERMISSION))
+    );
+}
+
+#[test]
+fn an_unidentified_subzone_does_not_hide_the_total() {
+    // a subzone is inside its package
+    for id in ["intel-rapl:0:0", "intel-rapl-mmio:0:0"] {
         let total = total_with(id, "core", |f, name| f.deny(name));
         assert_eq!(total.value, Some(10.0), "{id}");
     }
+}
+
+#[test]
+fn an_identified_mmio_duplicate_is_counted_once() {
+    let total = total_with("intel-rapl-mmio:0", "package-0", |_, _| {});
+    assert_eq!(total.value, Some(10.0));
+}
+
+#[test]
+fn unidentified_zones_are_not_deduplicated_by_their_placeholder_name() {
+    let f = FakeRoot::new();
+    for id in ["intel-rapl:1", "intel-rapl-mmio:1"] {
+        zone(&f, id, "package-1", 1);
+        f.deny(&format!("sys/devices/virtual/powercap/{id}/name"));
+    }
+    let domains = sample_power(&f, &mut PowerSampler::default(), 1_000);
+    assert_eq!(domains.len(), 2, "{domains:?}");
 }

@@ -173,8 +173,8 @@ fn discover(sysfs: Sysfs<'_>, r: &Roots) -> Result<Vec<Zone>, Failure> {
             .and_then(|n| if n.is_empty() { Err(INVALID) } else { Ok(n) });
         let (name, unidentified) = match name {
             Ok(name) => (name, None),
-            // Subzones and the MMIO copy are never added to the total.
-            Err(_) if id.matches(':').count() > 1 || id.starts_with("intel-rapl-mmio") => continue,
+            // A subzone is inside its parent and is never added to the total.
+            Err(_) if id.matches(':').count() > 1 => continue,
             Err(why) => (UNIDENTIFIED.to_string(), Some(why)),
         };
         if zones.len() == MAX_DOMAINS {
@@ -194,6 +194,9 @@ fn discover(sysfs: Sysfs<'_>, r: &Roots) -> Result<Vec<Zone>, Failure> {
         .filter(|z| !z.id.starts_with("intel-rapl-mmio"))
         .map(|z| z.name.clone())
         .collect();
-    zones.retain(|z| !z.id.starts_with("intel-rapl-mmio") || !names.contains(&z.name));
+    // Without a name, a zone cannot be shown to be a copy.
+    zones.retain(|z| {
+        !z.id.starts_with("intel-rapl-mmio") || z.unidentified.is_some() || !names.contains(&z.name)
+    });
     Ok(zones)
 }
