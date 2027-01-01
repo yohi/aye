@@ -1,6 +1,6 @@
 mod support;
 use aye::{collect::agents::AgentList, model::*, tui::app::*};
-use ratatui::crossterm::event::KeyCode::*;
+use ratatui::crossterm::event::{KeyCode::*, KeyEvent, KeyEventKind, KeyModifiers};
 use support::*;
 
 fn on(screen: Screen) -> App {
@@ -212,6 +212,34 @@ fn agents_cycle_views_sorts_and_filter_without_merging_projects() {
     let text = show(&app, &s, 120, 30);
     assert!(text.contains("my-app"), "{text}");
     assert!(!text.contains("lab-g"), "{text}");
+}
+
+#[test]
+fn agent_filter_ctrl_c_quits_on_press_and_ignores_release() {
+    let (mut app, s) = (on(Screen::Agents), snapshot());
+    press(&mut app, &s, &[Char('/')]);
+    let released = KeyEvent::new_with_kind(Char('c'), KeyModifiers::CONTROL, KeyEventKind::Release);
+    assert_eq!(app.on_key(released, &s), Action::None);
+    assert!(app.filtering && app.filter.is_empty());
+
+    let pressed = KeyEvent::new(Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(app.on_key(pressed, &s), Action::Quit);
+}
+
+#[test]
+fn agent_filter_q_is_text_and_enter_and_escape_keep_their_actions() {
+    let (mut app, s) = (on(Screen::Agents), snapshot());
+    assert_eq!(press(&mut app, &s, &[Char('/'), Char('q')]), Action::None);
+    assert!(app.filtering);
+    assert_eq!(app.filter, "q");
+    press(&mut app, &s, &[Enter]);
+    assert!(!app.filtering);
+    assert_eq!(app.filter, "q");
+
+    press(&mut app, &s, &[Char('/'), Esc]);
+    assert!(!app.filtering && app.filter.is_empty());
+    assert_eq!(app.screen, Screen::Agents);
+    assert_eq!(press(&mut app, &s, &[Char('q')]), Action::Quit);
 }
 
 #[test]

@@ -118,6 +118,9 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
         if self.filtering {
             match key.code {
                 KeyCode::Enter => self.filtering = false,
@@ -138,9 +141,6 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Action::Quit;
-            }
             KeyCode::Char('h') | KeyCode::Left => self.step(SCREENS.len() - 1),
             KeyCode::Char('l') | KeyCode::Right => self.step(1),
             KeyCode::Char('j') => {
