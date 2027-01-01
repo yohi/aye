@@ -67,6 +67,7 @@ aye doctor           取得元ごとの取得可否と理由
 | CPUアーキテクチャ | OSが `uname` で報告する実行環境 | 起動時 |
 | ストレージ | `/proc/self/mountinfo`、`statvfs` | 2秒 |
 | GPU | `/sys/class/drm` | 2秒 |
+| NPU | `/sys/class/accel`、対応Driverの読み取り専用sysfs | 2秒 |
 | Agent | `/proc/<pid>` | 2秒 |
 | コンテナ名 | Dockerの `GET /containers/json` | 10秒 |
 | ロード済みモデル | Ollamaの `GET /api/ps` | 10秒 |
@@ -123,13 +124,19 @@ Agentの検出:
 - Ollamaからはロード済みかどうかしか分かりません。推論中かどうかは常に `Unknown` です。
 - クラウドLLMの観測には対応していません。
 
-取得できないもの:
+## GPU / NPUの取得範囲
 
 - Intel GPUとNVIDIA GPUの使用率は `unsupported` です。AMD GPUの使用率は見本ファイルでのテストだけで、実機では未検証です。
+- GPUはDRMの `cardN` と `renderD*` をPCIアドレスまたは解決済みデバイスでまとめます。Connectorは数えません。型が確定できないGPUをIntegrated/Discreteと推測せず、PCI製品IDをモデル識別子として表示します。AMDのVRAM (`mem_info_vram_*`) とGTT (`mem_info_gtt_*`) はDriverが公開した使用量・合計を別々に表示します。Intel iGPUではシステムRAM全体をVRAMとして扱いません。
+- Intel `ivpu` NPUではKernelが公開する `npu_busy_time_us` と `npu_memory_utilization` を読みます。使用率は `Δbusy_us × 100 / (ΔCLOCK_MONOTONIC_ms × 1,000)` で算出します。初回、カウンター減少、0秒または6秒を超える間隔では `Pending` とし、100%を超える値は不正として扱います。Driverのbusy counterと同じく、分母はSuspend時間を含みません。メモリ値はDriverが報告するResident NPU buffer bytesで、容量上限ではありません。`power/runtime_status` は状態観測だけに使い、NPUを起動しません。
+- GPU全体のIntel使用率は取得しません。DRM fdinfoのEngine値は個別Clientの使用時間で、GPU全体値ではありません。全Processのfdinfo走査や、Runtime PMへの影響を確定できない計測経路は定期実行しません。NPU busy-timeはKernel 7.0のivpu実装でDriver内カウンターを読む方式です。
+- NPU使用率・Resident memoryはIntel `ivpu` の該当sysfs属性があるKernelでのみ取得します。推論負荷を生成していないため、負荷中の値は未検証です。GPU/NPUのRuntime PM状態は観測値として表示します。
+
+## 取得できないもの
 - リモートマウント(NFS、CIFS、SSHFSなど)は、一覧に出しますが容量は取得しません。意図しない外部通信を避けるためです。種類の分からないマウントは一覧に出しません。
 - `fuseblk`(ntfs-3gやexfat-fuseなど)は、一覧に出しますが容量は取得せず、Projectの探索にも使いません。実体が任意のFUSEプログラムで、通信しないことを確かめられないためです。
 - `/etc/os-release` が安全なローカルの場所にあると確認できない場合(ルートがoverlayの環境を含む)は、OS、カーネル、ホスト名、CPUの機種をまとめて取得不能にします。
-- GPUの収集も同じ判定でリンクを確かめます。`/sys` を読むため、この収集に限って `sysfs` のマウントを通します。
+- GPU/NPUの収集も同じ判定でリンクを確かめます。`/sys` を読むため、この収集に限って `sysfs` のマウントを通します。
 - 安全の判定は、マウント情報とリンクの確認時点のものです。確認後のマウントやリンクの変更、ネットワーク上のブロックデバイス(iSCSI、NBDなど)の上にあるファイルシステム、ライブラリが読むファイル(時刻表示の `/etc/localtime` など)は対象外で、通信が起きないことまでは保証しません。
 - 安全なローカルの場所だと確認できないDockerソケットは使いません。その場合、コンテナ名の代わりにIDの先頭12文字を表示します。
 - Git識別は、観測側と同じマウント名前空間・ルートで、安全と確認できたローカルマウント内のメタデータに限ります。Gitコマンドやリモートへの接続は行いません。別マウントへの参照やシンボリックリンクはたどりません。P／EコアはカーネルのCPU種別一覧で確認できた場合に表示します。

@@ -2,6 +2,7 @@ mod support;
 use aye::{
     collect::{
         agents::{AgentKind, AgentList, Environment},
+        gpu::Npu,
         repository::{DirectoryId, Head, Repository, Worktree, WorktreeId},
         resources::{CpuTopology, CpuUsage, LogicalCpu},
     },
@@ -76,6 +77,34 @@ fn system_reports_topology_and_resources_scroll_to_high_cpu_ids() {
     has(&show(&app, &s, 80, 24), &["CPU 71"]);
     press(&mut app, &s, &[Down; 40]);
     has(&show(&app, &s, 80, 24), &["Swap", "Cache:"]);
+}
+
+#[test]
+fn accelerator_panels_show_npu_usage_memory_and_power_state() {
+    let mut s = snapshot();
+    s.npus = Observed::ok(
+        vec![Npu {
+            name: "Intel NPU (AD1D)".into(),
+            driver: Some("intel_vpu".into()),
+            pci_address: Some("0000:00:0b.0".into()),
+            usage_percent: Observed::ok(12.5, "sysfs/ivpu", at(0)),
+            memory_bytes: Observed::ok(4096, "sysfs/ivpu", at(0)),
+            runtime_power_state: Observed::ok("suspended".into(), "sysfs", at(0)),
+        }],
+        "sysfs",
+        at(0),
+    );
+    let overview = show(&on(Screen::Overview), &s, 160, 50);
+    let system = show(&on(Screen::System), &s, 160, 50);
+    let resources = show(&on(Screen::Resources), &s, 160, 50);
+    assert!(overview.contains("NPU") && overview.contains("12%"));
+    assert!(system.contains("Intel NPU (AD1D)") && system.contains("suspended"));
+    assert!(
+        resources.contains("Intel NPU (AD1D)")
+            && resources.contains("12%")
+            && resources.contains("4K")
+            && resources.contains("suspended")
+    );
 }
 
 #[test]

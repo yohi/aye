@@ -369,9 +369,50 @@ fn doctor_text(s: &Snapshot) -> String {
                 |f| &f.usage,
             ),
         doctor_line("gpus", &s.gpus)
+            + &accelerator_identity_note(s.gpus.value.as_deref().unwrap_or_default(), |g| {
+                format!(
+                    "{}/{}",
+                    g.name.split_whitespace().next().unwrap_or("unknown"),
+                    g.driver.as_deref().unwrap_or("unknown")
+                )
+            })
             + &inner_note("usage", s.gpus.value.as_deref().unwrap_or_default(), |g| {
                 &g.usage_percent
-            }),
+            })
+            + &inner_note(
+                "dedicated memory",
+                s.gpus.value.as_deref().unwrap_or_default(),
+                |g| &g.dedicated_memory_used,
+            )
+            + &inner_note(
+                "shared memory",
+                s.gpus.value.as_deref().unwrap_or_default(),
+                |g| &g.shared_memory_used,
+            )
+            + &inner_note(
+                "runtime power",
+                s.gpus.value.as_deref().unwrap_or_default(),
+                |g| &g.runtime_power_state,
+            ),
+        doctor_line("npus", &s.npus)
+            + &accelerator_identity_note(s.npus.value.as_deref().unwrap_or_default(), |n| {
+                format!(
+                    "{}/{}",
+                    n.name.split_whitespace().next().unwrap_or("unknown"),
+                    n.driver.as_deref().unwrap_or("unknown")
+                )
+            })
+            + &inner_note("usage", s.npus.value.as_deref().unwrap_or_default(), |n| {
+                &n.usage_percent
+            })
+            + &inner_note("memory", s.npus.value.as_deref().unwrap_or_default(), |n| {
+                &n.memory_bytes
+            })
+            + &inner_note(
+                "runtime power",
+                s.npus.value.as_deref().unwrap_or_default(),
+                |n| &n.runtime_power_state,
+            ),
         doctor_line("agents", &s.agents) + &agents_note(s.agents.value.as_ref()),
         doctor_line("repository", &s.agents)
             + &inner_note(
@@ -384,6 +425,18 @@ fn doctor_text(s: &Snapshot) -> String {
         doctor_line("cloud_llm", &s.cloud_llm),
     ]
     .join("\n")
+}
+
+fn accelerator_identity_note<T>(devices: &[T], identity: impl Fn(&T) -> String) -> String {
+    let identities: std::collections::BTreeSet<_> = devices.iter().map(identity).collect();
+    if identities.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "  vendor/driver: {}",
+            identities.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    }
 }
 
 fn doctor_line<T>(item: &str, o: &Observed<T>) -> String {

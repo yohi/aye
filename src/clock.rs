@@ -3,6 +3,7 @@ use rustix::time::{ClockId, clock_gettime};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stamp {
     pub boot_ms: u64,
+    pub monotonic_ms: u64,
     pub unix_ms: u64,
 }
 
@@ -17,6 +18,7 @@ impl Clock for SystemClock {
     fn now(&self) -> Stamp {
         Stamp {
             boot_ms: millis(ClockId::Boottime),
+            monotonic_ms: millis(ClockId::Monotonic),
             unix_ms: millis(ClockId::Realtime),
         }
     }

@@ -3,6 +3,7 @@ use aye::{clock::*, model::*};
 fn at(boot_ms: u64) -> Stamp {
     Stamp {
         boot_ms,
+        monotonic_ms: boot_ms,
         unix_ms: 1_000_000,
     }
 }
@@ -39,15 +40,18 @@ fn wall_clock_changes_do_not_affect_age() {
         "proc",
         Stamp {
             boot_ms: 1_000,
+            monotonic_ms: 1_000,
             unix_ms: 5_000_000,
         },
     );
     let back = Stamp {
         boot_ms: 7_001,
+        monotonic_ms: 7_001,
         unix_ms: 0,
     };
     let forward = Stamp {
         boot_ms: 1_001,
+        monotonic_ms: 1_001,
         unix_ms: u64::MAX,
     };
     assert_eq!(o.aged(back, 2_000).status, Status::Stale);
@@ -68,4 +72,5 @@ fn system_clock_moves_forward() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     let b = SystemClock.now();
     assert!(b.boot_ms >= a.boot_ms + 15 && a.unix_ms > 1_600_000_000_000);
+    assert!(b.monotonic_ms >= a.monotonic_ms + 15);
 }

@@ -28,6 +28,7 @@ fn status_json_has_state_for_every_value() {
     let o = aye(&["status", "--json"]);
     assert_eq!(o.status.code(), Some(0));
     let j: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(j.get("npus").is_none());
     assert_eq!(
         (
             &j["schema_version"],
@@ -203,7 +204,9 @@ fn doctor_counts_inner_failures_without_paths() {
     };
     let gpus = doctor(&s, "gpus");
     assert!(
-        gpus.ends_with("usage not ok: 1 of 1 (1 unsupported: not supported)"),
+        gpus.contains("usage not ok: 1 of 1 (1 unsupported: not supported)")
+            && gpus.contains("dedicated memory not ok: 1 of 1")
+            && gpus.contains("shared memory not ok: 1 of 1"),
         "{gpus}"
     );
     let list = s.filesystems.value.as_mut().unwrap();

@@ -1,5 +1,6 @@
 mod support;
 use aye::{
+    clock::Stamp,
     collect::{gpu::*, resources::*, storage::*, *},
     model::*,
 };
@@ -290,12 +291,22 @@ fn gpu_states_are_distinct() {
         if let Some(b) = busy {
             f.write(&format!("{d}/gpu_busy_percent"), b);
         }
+        if n == 1 {
+            f.write(&format!("{d}/mem_info_vram_used"), "1073741824\n");
+            f.write(&format!("{d}/mem_info_vram_total"), "8589934592\n");
+            f.write(&format!("{d}/mem_info_gtt_used"), "268435456\n");
+            f.write(&format!("{d}/mem_info_gtt_total"), "17179869184\n");
+        }
     }
     f.write("sys/class/drm/card0-DP-1/status", "connected\n");
     f.deny("sys/class/drm/card3/device/gpu_busy_percent");
     let g = gpus(&f).unwrap();
     assert_eq!(g[0].name, "Intel (i915)");
     assert_eq!(g[1].usage_percent.value, Some(37.0));
+    assert_eq!(g[1].dedicated_memory_used.value, Some(1 << 30));
+    assert_eq!(g[1].dedicated_memory_total.value, Some(8 << 30));
+    assert_eq!(g[1].shared_memory_used.value, Some(256 << 20));
+    assert_eq!(g[1].shared_memory_total.value, Some(16 << 30));
     let got: Vec<_> = g
         .iter()
         .map(|g| (g.usage_percent.status, g.usage_percent.reason))
@@ -309,6 +320,103 @@ fn gpu_states_are_distinct() {
             (Status::Unavailable, Some(reason::PERMISSION)),
             (Status::Unavailable, Some(reason::INVALID)),
         ]
+    );
+}
+
+#[test]
+fn intel_npu_is_detected_and_busy_time_is_delta_sampled() {
+    let f = FakeRoot::new();
+    let pci = "sys/devices/pci0000:00/0000:00:0b.0";
+    f.write(
+        &format!("{pci}/uevent"),
+        "DRIVER=intel_vpu\nPCI_ID=8086:AD1D\nPCI_SLOT_NAME=0000:00:0b.0\n",
+    );
+    f.write(&format!("{pci}/npu_busy_time_us"), "1000\n");
+    f.write(&format!("{pci}/npu_memory_utilization"), "4096\n");
+    f.write(&format!("{pci}/power/runtime_status"), "suspended\n");
+    f.link(
+        "sys/class/accel/accel0",
+        "../../devices/pci0000:00/0000:00:0b.0/accel/accel0",
+    );
+    f.link(
+        "sys/devices/pci0000:00/0000:00:0b.0/accel/accel0/device",
+        "../..",
+    );
+    let roots = f.roots();
+    let mounts = MountTable::read(&roots).unwrap();
+    let mut sampler = NpuSampler::default();
+
+    let first = read_npus(&roots, at(0), &mounts, &probe_link, &mut sampler).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].driver.as_deref(), Some("intel_vpu"));
+    assert_eq!(first[0].pci_address.as_deref(), Some("0000:00:0b.0"));
+    assert_eq!(first[0].usage_percent.status, Status::Pending);
+    assert_eq!(first[0].memory_bytes.value, Some(4096));
+    assert_eq!(
+        first[0].runtime_power_state.value.as_deref(),
+        Some("suspended")
+    );
+
+    f.write(&format!("{pci}/npu_busy_time_us"), "3000\n");
+    let second = read_npus(
+        &roots,
+        Stamp {
+            boot_ms: 12_000,
+            monotonic_ms: 2_000,
+            unix_ms: 1_012_000,
+        },
+        &mounts,
+        &probe_link,
+        &mut sampler,
+    )
+    .unwrap();
+    assert_eq!(second[0].usage_percent.value, Some(0.1));
+
+    f.write(&format!("{pci}/npu_busy_time_us"), "2000\n");
+    let reset = read_npus(&roots, at(4_000), &mounts, &probe_link, &mut sampler).unwrap();
+    assert_eq!(reset[0].usage_percent.status, Status::Pending);
+    f.write(&format!("{pci}/npu_busy_time_us"), "4000\n");
+    let resumed = read_npus(&roots, at(6_000), &mounts, &probe_link, &mut sampler).unwrap();
+    assert_eq!(resumed[0].usage_percent.value, Some(0.1));
+    f.write(&format!("{pci}/npu_busy_time_us"), "2010000\n");
+    let invalid = read_npus(&roots, at(8_000), &mounts, &probe_link, &mut sampler).unwrap();
+    assert_eq!(invalid[0].usage_percent.status, Status::Unavailable);
+    assert_eq!(invalid[0].usage_percent.reason, Some(reason::INVALID));
+    f.write(&format!("{pci}/npu_busy_time_us"), "2020000\n");
+    let gap = read_npus(&roots, at(20_000), &mounts, &probe_link, &mut sampler).unwrap();
+    assert_eq!(gap[0].usage_percent.status, Status::Pending);
+}
+
+#[test]
+fn npu_paths_on_unsafe_mounts_are_never_touched() {
+    let f = FakeRoot::new();
+    let pci = "sys/devices/pci0000:00/0000:00:0b.0";
+    f.write(
+        &format!("{pci}/uevent"),
+        "DRIVER=intel_vpu\nPCI_ID=8086:AD1D\nPCI_SLOT_NAME=0000:00:0b.0\n",
+    );
+    f.write(&format!("{pci}/npu_busy_time_us"), "1000\n");
+    f.link(
+        "sys/class/accel/accel0",
+        "../../devices/pci0000:00/0000:00:0b.0/accel/accel0",
+    );
+    f.link(
+        "sys/devices/pci0000:00/0000:00:0b.0/accel/accel0/device",
+        "../..",
+    );
+    mount(&f, &[("sys", "nfs4")]);
+    let roots = f.roots();
+    let mounts = MountTable::read(&roots).unwrap();
+    assert_eq!(
+        read_npus(
+            &roots,
+            at(0),
+            &mounts,
+            &probe_link,
+            &mut NpuSampler::default()
+        )
+        .unwrap_err(),
+        Failure::Definite(reason::UNVERIFIED)
     );
 }
 
@@ -522,7 +630,10 @@ fn gpus(f: &FakeRoot) -> Result<Vec<Gpu>, Failure> {
 fn sysfs_card(f: &FakeRoot) {
     let pci = "sys/devices/pci0000:00/0000:00:02.0";
     f.write(&format!("{pci}/vendor"), "0x1002\n");
-    f.write(&format!("{pci}/uevent"), "DRIVER=amdgpu\n");
+    f.write(
+        &format!("{pci}/uevent"),
+        "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:00:02.0\n",
+    );
     f.write(&format!("{pci}/gpu_busy_percent"), "37\n");
     f.link(&format!("{pci}/drm/card1/device"), "../../../0000:00:02.0");
     f.link(
@@ -561,6 +672,26 @@ fn gpus_are_read_through_the_links_of_a_sysfs_mount() {
         resolve_local(&f.path("sys/class"), &t, &probe_link),
         Err(Failure::Definite(reason::UNVERIFIED))
     );
+}
+
+#[test]
+fn gpu_card_and_render_nodes_are_deduplicated_by_device() {
+    let f = FakeRoot::new();
+    sysfs_card(&f);
+    let pci = "sys/devices/pci0000:00/0000:00:02.0";
+    f.link(
+        &format!("{pci}/drm/renderD128/device"),
+        "../../../0000:00:02.0",
+    );
+    f.link(
+        "sys/class/drm/renderD128",
+        "../../devices/pci0000:00/0000:00:02.0/drm/renderD128",
+    );
+    mount(&f, &[("sys", "sysfs")]);
+    let gpus = gpus(&f).unwrap();
+    assert_eq!(gpus.len(), 1);
+    assert_eq!(gpus[0].device_nodes, ["card1", "renderD128"]);
+    assert_eq!(gpus[0].pci_address.as_deref(), Some("0000:00:02.0"));
 }
 
 #[test]
