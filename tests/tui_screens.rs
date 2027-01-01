@@ -38,7 +38,11 @@ fn wide_resources_share_a_history_row_with_a_bounded_storage_bar() {
     );
     let root = text.lines().find(|line| line.contains("ext4")).unwrap();
     assert!(root.find("ext4").unwrap() < root.find("41%").unwrap());
-    let bar_len = root.chars().filter(|c| matches!(c, '█' | '░')).count();
+    let bar_len = if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+        root.chars().filter(|c| matches!(c, '#' | '.')).count()
+    } else {
+        root.chars().filter(|c| matches!(c, '█' | '░')).count()
+    };
     assert!((8..=24).contains(&bar_len), "{root}");
 }
 

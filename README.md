@@ -27,7 +27,7 @@ cargo build --release
 | `Esc` | 詳細を閉じる。それ以外ではOverviewへ戻る |
 | `q` / `Ctrl+C` | 終了する |
 
-AI Agents画面では `v` で表示を切り替え、`s` で並び順を変え、`/` で絞り込みます。Project表示でも個別のAgent行を維持し、同名のRepositoryを合算しません。
+AI Agents画面では `v` で表示を切り替え、`s` で並び順を変え、`/` で絞り込みます。フィルター入力中は `Enter` で入力を確定し、`Esc` でフィルターを消去します。終了には `Ctrl+C` を使います。Project表示でも個別のAgent行を維持し、同名のRepositoryを合算しません。
 
 幅96文字以上では主要パネルを横に並べ、136文字以上ではResourcesのStorageとGPUも横に並べます。狭い端末では一部を縦に積み、上下キーでスクロールできます。端末が低いときのLLMs画面は選択モデルを優先します。24×6より小さい端末では `Terminal too small` と表示します。
 

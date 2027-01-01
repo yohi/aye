@@ -30,7 +30,12 @@ fn overview_dashboard_groups_panels_by_purpose() {
 #[test]
 fn graph_scales_to_two_rows() {
     let g = graph(&[None, Some(0.0), Some(50.0), Some(100.0)]);
-    assert_eq!(g, ["   █", " ▁██"]);
+    let expected = if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+        ["...#", ".###"]
+    } else {
+        ["   █", " ▁██"]
+    };
+    assert_eq!(g, expected);
 }
 
 #[test]
