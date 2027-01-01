@@ -494,12 +494,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     }
     let height = usize::from(inner.height);
     let first = selected.map_or(0, |i| (i + 1).saturating_sub(height));
-    let mut duplicate_names = BTreeMap::new();
-    for row in &rows {
-        if let Entry::Group(group) = row {
-            *duplicate_names.entry(group.name()).or_insert(0usize) += 1;
-        }
-    }
+    let identity_tags = group_identity_tags(s, worktrees);
     for ((i, row), y) in rows
         .iter()
         .enumerate()
@@ -507,7 +502,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
         .zip(inner.y..inner.bottom())
     {
         let mut cells = if grouping {
-            group_cells(row, worktrees, cols[0].width, &duplicate_names)
+            group_cells(row, worktrees, cols[0].width, &identity_tags)
         } else {
             row.row(inner.width)
         };
@@ -571,24 +566,14 @@ fn group_cells(
     row: &Entry<'_>,
     worktrees: bool,
     name_width: usize,
-    name_counts: &BTreeMap<String, usize>,
+    identity_tags: &BTreeMap<GroupKey, usize>,
 ) -> [String; 8] {
     if let Entry::Group(group) = row {
         let name = group.name();
-        let name = if name_counts.get(&name).is_some_and(|&count| count > 1) {
-            // Stable within the view and independent of sort/filter; full
-            // identities and paths remain available in the details.
-            let id = match group.key {
-                GroupKey::Repository(id) => id,
-                GroupKey::Worktree(_, id) => id.root,
-            };
-            let tag = format!(" #{:x}:{:x}", id.mount, id.inode);
+        let name = if let Some(tag) = identity_tags.get(&group.key) {
+            let tag = format!("#{tag} ");
             let room = name_width.saturating_sub(tag.len());
-            if room >= 4 {
-                format!("{}{tag}", crate::view::fit_head(&name, room).trim_end())
-            } else {
-                name
-            }
+            format!("{tag}{}", crate::view::fit_head(&name, room))
         } else {
             name
         };
@@ -622,13 +607,33 @@ fn group_cells(
             short(&agent.cpu_percent, percent),
             short(&agent.rss_bytes, |n| fmt_bytes(*n)),
             "—".into(),
-            agent.kind.name().into(),
+            if worktrees {
+                "—".into()
+            } else {
+                agent.kind.name().into()
+            },
             worded(&agent.project, project_name),
             agent.environment.label().into(),
         ]
     } else {
         unreachable!("process entries use their own columns")
     }
+}
+
+fn group_identity_tags(s: &Snapshot, worktrees: bool) -> BTreeMap<GroupKey, usize> {
+    let mut names = BTreeMap::<String, Vec<GroupKey>>::new();
+    for entry in repository_entries(s, worktrees) {
+        if let Entry::Group(group) = entry {
+            names.entry(group.name()).or_default().push(group.key);
+        }
+    }
+    let mut tags = BTreeMap::new();
+    for keys in names.into_values().filter(|keys| keys.len() > 1) {
+        for (index, key) in keys.into_iter().enumerate() {
+            tags.insert(key, index + 1);
+        }
+    }
+    tags
 }
 
 fn agent_columns(width: u16) -> [Column; 8] {

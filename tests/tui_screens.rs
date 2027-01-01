@@ -1,7 +1,7 @@
 mod support;
 use aye::{
     collect::{
-        agents::{AgentList, Environment},
+        agents::{AgentKind, AgentList, Environment},
         repository::{DirectoryId, Head, Repository, Worktree, WorktreeId},
         resources::{CpuTopology, CpuUsage, LogicalCpu},
     },
@@ -158,6 +158,148 @@ fn repository_and_worktree_modes_keep_verified_groups_separate_and_open_details(
     );
     assert_eq!(show(&app, &s, 120, 40).matches("40%").count(), 1);
 }
+
+#[test]
+fn repository_rows_keep_distinct_ids_visible_at_narrow_widths() {
+    let mut s = snapshot();
+    let agents = &mut s.agents.value.as_mut().unwrap().agents;
+    agents.truncate(2);
+    for (index, agent) in agents.iter_mut().enumerate() {
+        let id = DirectoryId {
+            mount: 0x1234_abcd,
+            major: 8,
+            minor: 2,
+            inode: 0x1234_5678_9abc_def0 + index as u64,
+        };
+        agent.cpu_percent = Observed::ok(40.0, "proc", at(0));
+        agent.rss_bytes = Observed::ok(64 << 20, "proc", at(0));
+        agent.environment = Environment::Host;
+        agent.repository = Observed::ok(
+            Repository {
+                id,
+                root: format!("/code/{index}/same-repo-name").into(),
+                git_dir: format!("/code/{index}/same-repo-name/.git").into(),
+                common_dir: format!("/code/{index}/same-repo-name/.git").into(),
+                head: Head::Branch("main".into()),
+                worktree: Some(Worktree {
+                    id: WorktreeId {
+                        root: DirectoryId {
+                            inode: 0x9876_5432_1000_0000 + index as u64,
+                            ..id
+                        },
+                        git_dir: DirectoryId {
+                            inode: 0x8765_4321_0000_0000 + index as u64,
+                            ..id
+                        },
+                    },
+                    root: format!("/code/{index}/same-worktree-name").into(),
+                }),
+            }
+            .into(),
+            "git metadata",
+            at(0),
+        );
+    }
+
+    let mut app = on(Screen::Agents);
+    press(&mut app, &s, &[Char('v'), Char('v')]);
+    let repositories = show(&app, &s, 80, 24);
+    let labels: Vec<_> = repositories
+        .lines()
+        .filter(|line| line.contains("40%"))
+        .filter_map(|line| line.split("│ ").nth(1)?.split_whitespace().next())
+        .collect();
+    assert_eq!(labels.len(), 2, "{repositories}");
+    assert_ne!(labels[0], labels[1], "{repositories}");
+
+    press(&mut app, &s, &[Char('s')]);
+    let sorted = show(&app, &s, 80, 24);
+    has(&sorted, &["#1", "#2"]);
+    app.filter = "claude".into();
+    let filtered = show(&app, &s, 80, 24);
+    has(&filtered, &["#2"]);
+    assert!(!filtered.contains("#1"), "{filtered}");
+}
+
+#[test]
+fn worktree_branch_column_does_not_show_agent_kinds_for_unverified_or_bare_rows() {
+    let mut s = snapshot();
+    let agents = &mut s.agents.value.as_mut().unwrap().agents;
+    agents.truncate(3);
+    for (index, agent) in agents.iter_mut().enumerate() {
+        agent.cpu_percent = Observed::ok(40.0, "proc", at(0));
+        agent.environment = Environment::Host;
+        agent.kind = match index {
+            0 => AgentKind::Opencode,
+            1 => AgentKind::Claude,
+            _ => AgentKind::Codex,
+        };
+    }
+    let id = DirectoryId {
+        mount: 1,
+        major: 8,
+        minor: 2,
+        inode: 100,
+    };
+    agents[0].repository = Observed::ok(
+        Repository {
+            id,
+            root: "/code/known/same-repo-name".into(),
+            git_dir: "/code/known/same-repo-name/.git".into(),
+            common_dir: "/code/known/same-repo-name/.git".into(),
+            head: Head::Branch("feature/known-branch".into()),
+            worktree: Some(Worktree {
+                id: WorktreeId {
+                    root: DirectoryId { inode: 101, ..id },
+                    git_dir: DirectoryId { inode: 102, ..id },
+                },
+                root: "/code/known/shared-worktree-name".into(),
+            }),
+        }
+        .into(),
+        "git metadata",
+        at(0),
+    );
+    agents[1].repository = Observed::unavailable("git metadata", reason::PERMISSION);
+    agents[2].repository = Observed::ok(
+        Repository {
+            id: DirectoryId { inode: 200, ..id },
+            root: "/code/bare/same-repo-name".into(),
+            git_dir: "/code/bare/.git".into(),
+            common_dir: "/code/bare/.git".into(),
+            head: Head::Branch("must-not-display".into()),
+            worktree: None,
+        }
+        .into(),
+        "git metadata",
+        at(0),
+    );
+    let detail = (agents[1].pid, agents[1].start_ticks);
+
+    let mut app = on(Screen::Agents);
+    press(&mut app, &s, &[Char('v'), Char('v')]);
+    let projects = show(&app, &s, 120, 40);
+    has(&projects, &["AGENT TYPES", "opencode", "claude", "codex"]);
+
+    press(&mut app, &s, &[Char('v')]);
+    let worktrees = show(&app, &s, 120, 40);
+    has(
+        &worktrees,
+        &["BRANCH", "feature/known-branch", "Unknown #", "Bare #"],
+    );
+    for line in worktrees
+        .lines()
+        .filter(|line| line.contains("Unknown #") || line.contains("Bare #"))
+    {
+        assert!(
+            !line.contains("opencode") && !line.contains("claude") && !line.contains("codex"),
+            "{line}"
+        );
+    }
+    app.detail = Some(detail);
+    has(&show(&app, &s, 120, 40), &["Agent Details: claude"]);
+}
+
 fn has(t: &str, wants: &[&str]) {
     for w in wants {
         assert!(t.contains(w), "{w}\n{t}");
