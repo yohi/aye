@@ -507,7 +507,7 @@ fn draw_list(
         }
     }
     if has_more {
-        let marker = Line::styled(format!("{} of {count} shown", shown), DIM);
+        let marker = Line::styled(format!("{shown} of {count} shown"), DIM);
         marker.render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buf);
     }
     selected_y
