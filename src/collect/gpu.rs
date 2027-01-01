@@ -57,12 +57,21 @@ pub struct NpuSampler {
     previous: BTreeMap<String, (u64, Stamp)>,
 }
 
+const MAX_ACCEL_CLASS_ENTRIES: usize = 64;
+const MAX_NPU_DEVICES: usize = 16;
+
 impl NpuSampler {
     fn observe(&mut self, key: &str, busy_us: u64, now: Stamp) -> Result<Option<f64>, Failure> {
         let previous = self.previous.insert(key.to_string(), (busy_us, now));
         let Some((last_busy, last_at)) = previous else {
             return Ok(None);
         };
+        let Some(boot_elapsed_ms) = now.boot_ms.checked_sub(last_at.boot_ms) else {
+            return Ok(None);
+        };
+        if boot_elapsed_ms > MAX_GAP_MS {
+            return Ok(None);
+        }
         let Some(elapsed_ms) = now.monotonic_ms.checked_sub(last_at.monotonic_ms) else {
             return Ok(None);
         };
@@ -89,7 +98,6 @@ pub fn read_npus(
     probe: Probe<'_>,
     sampler: &mut NpuSampler,
 ) -> Result<Vec<Npu>, Failure> {
-    const LIMIT: usize = 16;
     let resolve = |path: &Path| resolve_sysfs(path, mounts, probe);
     let accel = match resolve(&r.sys.join("class/accel")) {
         Ok(path) => path,
@@ -107,21 +115,11 @@ pub fn read_npus(
         }
         Err(error) => return Err(classify(&error)),
     };
-    let mut names = Vec::new();
-    for entry in entries.take(LIMIT + 1) {
-        let entry = entry.map_err(|e| classify(&e))?;
-        let name = entry.file_name();
-        if name.to_str().is_some_and(|name| {
-            name.strip_prefix("accel")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        }) {
-            names.push(name);
-            if names.len() > LIMIT {
-                return Err(INVALID);
-            }
-        }
-    }
-    names.sort();
+    let names = accel_names(entries.map(|entry| {
+        entry
+            .map(|entry| entry.file_name())
+            .map_err(|error| classify(&error))
+    }))?;
     let mut result = Vec::with_capacity(names.len());
     let mut keys = std::collections::BTreeSet::new();
     let mut first_error = None;
@@ -129,7 +127,10 @@ pub fn read_npus(
         let class_device = accel.join(name);
         let device = match resolve(&class_device.join("device")) {
             Ok(path) => path,
-            Err(Failure::Definite(reason::NOT_FOUND)) => continue,
+            Err(Failure::Definite(reason::NOT_FOUND)) => {
+                first_error.get_or_insert(Failure::Definite(reason::INCOMPLETE));
+                continue;
+            }
             Err(error) => {
                 first_error.get_or_insert(error);
                 continue;
@@ -141,6 +142,9 @@ pub fn read_npus(
                 let identity = npu.pci_address.clone().unwrap_or(key);
                 if keys.insert(identity) {
                     result.push(npu);
+                    if result.len() > MAX_NPU_DEVICES {
+                        return Err(INVALID);
+                    }
                 }
             }
             Err(error) => {
@@ -148,12 +152,35 @@ pub fn read_npus(
             }
         }
     }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
     if result.is_empty() {
         sampler.previous.clear();
-        return Err(first_error.unwrap_or(Failure::Definite(reason::NO_NPU)));
+        return Err(Failure::Definite(reason::NO_NPU));
     }
     sampler.previous.retain(|key, _| keys.contains(key));
     Ok(result)
+}
+
+fn accel_names(
+    entries: impl IntoIterator<Item = Result<std::ffi::OsString, Failure>>,
+) -> Result<Vec<std::ffi::OsString>, Failure> {
+    let mut names = Vec::new();
+    for (index, entry) in entries.into_iter().enumerate() {
+        if index >= MAX_ACCEL_CLASS_ENTRIES {
+            return Err(Failure::Definite(reason::INCOMPLETE));
+        }
+        let name = entry?;
+        if name.to_str().is_some_and(|name| {
+            name.strip_prefix("accel")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 fn read_npu(
@@ -450,4 +477,29 @@ fn read_busy(text: Result<String, Failure>) -> Result<f64, Failure> {
         .filter(|&v| v <= 100)
         .map(f64::from)
         .ok_or(INVALID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accel_names;
+    use crate::model::{Failure, reason};
+    use std::ffi::OsString;
+
+    #[test]
+    fn accel_enumeration_ignores_unrelated_entries_without_truncating() {
+        let entries = (0..17)
+            .map(|index| Ok(OsString::from(format!("other-{index:02}"))))
+            .chain([Ok(OsString::from("accel0"))]);
+
+        assert_eq!(accel_names(entries).unwrap(), [OsString::from("accel0")]);
+    }
+
+    #[test]
+    fn accel_enumeration_rejects_an_unbounded_directory() {
+        let entries = (0..65).map(|index| Ok(OsString::from(format!("other-{index:02}"))));
+        assert_eq!(
+            accel_names(entries),
+            Err(Failure::Definite(reason::INCOMPLETE))
+        );
+    }
 }

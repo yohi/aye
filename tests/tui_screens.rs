@@ -108,6 +108,48 @@ fn accelerator_panels_show_npu_usage_memory_and_power_state() {
 }
 
 #[test]
+fn gpu_memory_panel_distinguishes_current_stale_and_unavailable_totals() {
+    let mut current = snapshot();
+    let gpu = &mut current.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = Observed::ok(4096, "sysfs", at(0));
+    gpu.dedicated_memory_total = Observed::ok(8192, "sysfs", at(0));
+    gpu.shared_memory_used = Observed::ok(1024, "sysfs", at(0));
+    gpu.shared_memory_total = Observed::ok(4096, "sysfs", at(0));
+    let text = show(&on(Screen::System), &current, 160, 50);
+    assert!(text.contains("VRAM 4K / 8K · Shared 1K / 4K"), "{text}");
+    assert!(!text.contains("Stale"), "{text}");
+
+    let stale = |value| {
+        let mut observed = Observed::ok(value, "sysfs", at(0));
+        observed.status = Status::Stale;
+        observed.reason = Some(reason::EXPIRED);
+        observed
+    };
+    let mut both_stale = current.clone();
+    let gpu = &mut both_stale.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = stale(4096);
+    gpu.dedicated_memory_total = stale(8192);
+    let text = show(&on(Screen::System), &both_stale, 160, 50);
+    assert!(text.contains("VRAM 4K Stale / 8K Stale"), "{text}");
+
+    let mut one_stale = current.clone();
+    let gpu = &mut one_stale.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = stale(4096);
+    gpu.shared_memory_total = stale(4096);
+    let text = show(&on(Screen::System), &one_stale, 160, 50);
+    assert!(
+        text.contains("VRAM 4K Stale / 8K · Shared 1K / 4K Stale"),
+        "{text}"
+    );
+
+    let unavailable = show(&on(Screen::System), &snapshot(), 160, 50);
+    assert!(
+        unavailable.contains("VRAM Unsupported · Shared Unsupported"),
+        "{unavailable}"
+    );
+}
+
+#[test]
 fn repository_and_worktree_modes_keep_verified_groups_separate_and_open_details() {
     let mut s = snapshot();
     let list = &mut s.agents.value.as_mut().unwrap().agents;

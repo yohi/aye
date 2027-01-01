@@ -358,18 +358,7 @@ fn intel_npu_is_detected_and_busy_time_is_delta_sampled() {
     );
 
     f.write(&format!("{pci}/npu_busy_time_us"), "3000\n");
-    let second = read_npus(
-        &roots,
-        Stamp {
-            boot_ms: 12_000,
-            monotonic_ms: 2_000,
-            unix_ms: 1_012_000,
-        },
-        &mounts,
-        &probe_link,
-        &mut sampler,
-    )
-    .unwrap();
+    let second = read_npus(&roots, at(2_000), &mounts, &probe_link, &mut sampler).unwrap();
     assert_eq!(second[0].usage_percent.value, Some(0.1));
 
     f.write(&format!("{pci}/npu_busy_time_us"), "2000\n");
@@ -378,13 +367,102 @@ fn intel_npu_is_detected_and_busy_time_is_delta_sampled() {
     f.write(&format!("{pci}/npu_busy_time_us"), "4000\n");
     let resumed = read_npus(&roots, at(6_000), &mounts, &probe_link, &mut sampler).unwrap();
     assert_eq!(resumed[0].usage_percent.value, Some(0.1));
-    f.write(&format!("{pci}/npu_busy_time_us"), "2010000\n");
-    let invalid = read_npus(&roots, at(8_000), &mounts, &probe_link, &mut sampler).unwrap();
+
+    f.write(&format!("{pci}/npu_busy_time_us"), "6000\n");
+    let after_suspend = read_npus(
+        &roots,
+        Stamp {
+            boot_ms: 18_000,
+            monotonic_ms: 8_000,
+            unix_ms: 1_018_000,
+        },
+        &mounts,
+        &probe_link,
+        &mut sampler,
+    )
+    .unwrap();
+    assert_eq!(after_suspend[0].usage_percent.status, Status::Pending);
+
+    f.write(&format!("{pci}/npu_busy_time_us"), "8000\n");
+    let resumed = read_npus(
+        &roots,
+        Stamp {
+            boot_ms: 20_000,
+            monotonic_ms: 10_000,
+            unix_ms: 1_020_000,
+        },
+        &mounts,
+        &probe_link,
+        &mut sampler,
+    )
+    .unwrap();
+    assert_eq!(resumed[0].usage_percent.value, Some(0.1));
+
+    f.write(&format!("{pci}/npu_busy_time_us"), "2018000\n");
+    let invalid = read_npus(
+        &roots,
+        Stamp {
+            boot_ms: 22_000,
+            monotonic_ms: 12_000,
+            unix_ms: 1_022_000,
+        },
+        &mounts,
+        &probe_link,
+        &mut sampler,
+    )
+    .unwrap();
     assert_eq!(invalid[0].usage_percent.status, Status::Unavailable);
     assert_eq!(invalid[0].usage_percent.reason, Some(reason::INVALID));
-    f.write(&format!("{pci}/npu_busy_time_us"), "2020000\n");
-    let gap = read_npus(&roots, at(20_000), &mounts, &probe_link, &mut sampler).unwrap();
+    f.write(&format!("{pci}/npu_busy_time_us"), "2028000\n");
+    let gap = read_npus(&roots, at(32_000), &mounts, &probe_link, &mut sampler).unwrap();
     assert_eq!(gap[0].usage_percent.status, Status::Pending);
+}
+
+#[test]
+fn npu_enumeration_does_not_count_unrelated_class_entries_as_devices() {
+    let f = FakeRoot::new();
+    for index in 0..17 {
+        f.write(&format!("sys/class/accel/other-{index:02}"), "");
+    }
+    add_intel_npu(&f, 0, "0000:00:0b.0");
+    let roots = f.roots();
+    let mounts = MountTable::read(&roots).unwrap();
+
+    let npus = read_npus(
+        &roots,
+        at(0),
+        &mounts,
+        &probe_link,
+        &mut NpuSampler::default(),
+    )
+    .expect("one valid NPU among unrelated class entries");
+    assert_eq!(npus.len(), 1);
+    assert_eq!(npus[0].pci_address.as_deref(), Some("0000:00:0b.0"));
+}
+
+#[test]
+fn npu_device_limit_accepts_sixteen_and_rejects_seventeen_devices() {
+    for device_count in [16, 17] {
+        let f = FakeRoot::new();
+        for index in 0..device_count {
+            add_intel_npu(&f, index, &format!("0000:00:{:02x}.0", 0x10 + index));
+        }
+        let roots = f.roots();
+        let mounts = MountTable::read(&roots).unwrap();
+        let result = read_npus(
+            &roots,
+            at(0),
+            &mounts,
+            &probe_link,
+            &mut NpuSampler::default(),
+        );
+
+        if device_count == 16 {
+            assert_eq!(result.unwrap().len(), 16);
+        } else {
+            assert_eq!(result, Err(Failure::Definite(reason::INVALID)));
+        }
+    }
 }
 
 #[test]
@@ -417,6 +495,44 @@ fn npu_paths_on_unsafe_mounts_are_never_touched() {
         )
         .unwrap_err(),
         Failure::Definite(reason::UNVERIFIED)
+    );
+}
+
+#[test]
+fn npu_list_is_not_successful_when_an_accel_entry_cannot_be_identified() {
+    let f = FakeRoot::new();
+    let pci = "sys/devices/pci0000:00/0000:00:0b.0";
+    f.write(
+        &format!("{pci}/uevent"),
+        "DRIVER=intel_vpu\nPCI_ID=8086:AD1D\nPCI_SLOT_NAME=0000:00:0b.0\n",
+    );
+    f.write(&format!("{pci}/npu_busy_time_us"), "1000\n");
+    f.write(&format!("{pci}/npu_memory_utilization"), "4096\n");
+    f.write(&format!("{pci}/power/runtime_status"), "suspended\n");
+    f.link(
+        "sys/class/accel/accel0",
+        "../../devices/pci0000:00/0000:00:0b.0/accel/accel0",
+    );
+    f.link(
+        "sys/devices/pci0000:00/0000:00:0b.0/accel/accel0/device",
+        "../..",
+    );
+    f.link(
+        "sys/class/accel/accel1",
+        "../../devices/pci0000:00/0000:00:0c.0/accel/accel1",
+    );
+    let roots = f.roots();
+    let mounts = MountTable::read(&roots).unwrap();
+
+    assert_eq!(
+        read_npus(
+            &roots,
+            at(0),
+            &mounts,
+            &probe_link,
+            &mut NpuSampler::default()
+        ),
+        Err(Failure::Definite(reason::INCOMPLETE))
     );
 }
 
@@ -619,6 +735,22 @@ fn fuseblk_is_listed_but_never_measured() {
         got[1],
         ("/win", Status::Unsupported, Some(reason::UNVERIFIED))
     );
+}
+
+fn add_intel_npu(f: &FakeRoot, index: u32, pci_address: &str) {
+    let pci = format!("sys/devices/pci0000:00/{pci_address}");
+    f.write(
+        &format!("{pci}/uevent"),
+        &format!("DRIVER=intel_vpu\nPCI_ID=8086:AD1D\nPCI_SLOT_NAME={pci_address}\n"),
+    );
+    f.write(&format!("{pci}/npu_busy_time_us"), "1000\n");
+    f.write(&format!("{pci}/npu_memory_utilization"), "4096\n");
+    f.write(&format!("{pci}/power/runtime_status"), "suspended\n");
+    f.link(
+        &format!("sys/class/accel/accel{index}"),
+        format!("../../devices/pci0000:00/{pci_address}/accel/accel{index}"),
+    );
+    f.link(&format!("{pci}/accel/accel{index}/device"), "../..");
 }
 
 fn gpus(f: &FakeRoot) -> Result<Vec<Gpu>, Failure> {

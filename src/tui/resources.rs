@@ -393,12 +393,16 @@ fn gpu(s: &Snapshot, width: u16) -> Panel {
 
 fn memory_pair(used: &Observed<u64>, total: &Observed<u64>) -> String {
     match (used.value, total.value) {
-        (Some(used), Some(total)) => format!("{} / {}", fmt_bytes(used), fmt_bytes(total)),
-        (Some(used), None) => {
+        (Some(_), Some(_)) => format!(
+            "{} / {}",
+            worded(used, |bytes| fmt_bytes(*bytes)),
+            worded(total, |bytes| fmt_bytes(*bytes))
+        ),
+        (Some(_), None) => {
             format!(
                 "{} used; total {}",
-                fmt_bytes(used),
-                status_word(total.status)
+                worded(used, |bytes| fmt_bytes(*bytes)),
+                worded(total, |bytes| fmt_bytes(*bytes))
             )
         }
         (None, _) if used.status == Status::Unsupported => "Unsupported".into(),
