@@ -40,6 +40,7 @@ pub enum MountKind {
 
 #[derive(Clone, Debug)]
 pub struct Mount {
+    pub id: u64,
     pub path: PathBuf,
     pub fs_type: String,
     pub kind: MountKind,
@@ -77,6 +78,10 @@ impl MountTable {
                 table.proc_hides_pids = Some(hides_pids(fields[5]) || hides_pids(super_options));
             }
             table.mounts.push(Mount {
+                id: std::str::from_utf8(fields[0])
+                    .map_err(|_| INVALID)?
+                    .parse()
+                    .map_err(|_| INVALID)?,
                 path,
                 kind: kind_of(&fs_type),
                 fs_type,
@@ -89,6 +94,22 @@ impl MountTable {
     /// pathに至るマウントがすべてLocalかTmpfsならtrue。ファイルには触れない
     pub fn is_safe(&self, path: &Path) -> bool {
         self.all_on_path(path, is_local)
+    }
+
+    /// A pinned fd must still be on the visible, approved mount at this path.
+    pub(super) fn verified_mount(&self, path: &Path, id: u64) -> Option<&Path> {
+        if !self.is_safe(path) {
+            return None;
+        }
+        let nearest = self
+            .mounts
+            .iter()
+            .filter(|m| path.starts_with(&m.path))
+            .max_by_key(|m| m.path.as_os_str().len())?;
+        self.mounts
+            .iter()
+            .find(|m| m.id == id && m.path == nearest.path)
+            .map(|m| m.path.as_path())
     }
 
     /// sysfsの中を読む収集用。is_safeの条件に加えて、sysfsのマウントだけを通す

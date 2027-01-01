@@ -1,5 +1,6 @@
 use super::{
     INVALID, Roots, classify,
+    repository::{self, DirectoryId, RepoCache, Repository},
     resources::read_uptime,
     storage::{MountTable, Probe, probe_link, resolve_local},
 };
@@ -7,13 +8,20 @@ use crate::{
     clock::Stamp,
     model::{Failure, MAX_GAP_MS, Observed, reason},
 };
+use rustix::{
+    fd::OwnedFd,
+    fs::{CWD, Mode, OFlags, openat, readlinkat},
+};
 use serde::Serialize;
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    io,
+    fs::File,
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
 };
 
 const SOURCE: &str = "proc";
@@ -94,8 +102,31 @@ pub struct Agent {
     pub elapsed_secs: Observed<u64>,
     pub project: Observed<Project>,
     pub container_id: Option<String>,
+    #[serde(skip)]
+    pub environment: Environment,
+    #[serde(skip)]
+    pub working_directory: Observed<PathBuf>,
+    #[serde(skip)]
+    pub repository: Observed<Arc<Repository>>,
     /// 常にUnknown
     pub activity: Observed<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Environment {
+    Host,
+    Docker,
+    Unknown,
+}
+
+impl Environment {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Host => "Host",
+            Self::Docker => "Docker",
+            Self::Unknown => "Unknown",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -118,6 +149,7 @@ impl AgentList {
 pub struct AgentScanner {
     roots: Roots,
     prev: HashMap<(u32, u64), (u64, Stamp)>,
+    repos: RepoCache,
 }
 
 impl AgentScanner {
@@ -125,6 +157,7 @@ impl AgentScanner {
         Self {
             roots,
             prev: HashMap::new(),
+            repos: RepoCache::default(),
         }
     }
 
@@ -160,6 +193,16 @@ impl AgentScanner {
         let hz = rustix::param::clock_ticks_per_second();
         let page = rustix::param::page_size() as u64;
         let self_ns = std::fs::read_link(self.roots.proc.join("self/ns/mnt")).ok();
+        let self_root = openat(
+            CWD,
+            self.roots.proc.join("self/root"),
+            DIRECTORY,
+            Mode::empty(),
+        )
+        .ok()
+        .and_then(|fd| DirectoryId::pinned(&fd).ok());
+        let deadline = self.repos.begin();
+        let mut projects: HashMap<_, Result<Project, Failure>> = HashMap::new();
         let mut seen = HashMap::new();
         for c in found {
             let Stat {
@@ -191,12 +234,60 @@ impl AgentScanner {
                 && container_id.is_none()
                 && self_ns.is_some()
                 && std::fs::read_link(c.dir.join("ns/mnt")).ok() == self_ns;
-            let project = std::fs::read_link(c.dir.join("cwd"))
-                .map_err(|e| classify(&e))
-                .and_then(|cwd| {
-                    let home = self.roots.home.as_deref();
-                    resolve_project(&cwd, same_ns, home, &mounts, &probe_link)
-                });
+            let environment = if container_id.is_some() {
+                Environment::Docker
+            } else if same_ns {
+                Environment::Host
+            } else {
+                Environment::Unknown
+            };
+            let cwd = std::fs::read_link(c.dir.join("cwd")).map_err(|e| classify(&e));
+            let location = cwd.as_ref().map_err(|e| *e).and_then(|cwd| {
+                if !same_ns || cwd.as_os_str().as_bytes().ends_with(DELETED) || !mounts.is_safe(cwd)
+                {
+                    return Err(Failure::Unsupported(reason::UNVERIFIED));
+                }
+                if Instant::now() >= deadline {
+                    return Err(Failure::Definite(reason::TIMEOUT));
+                }
+                let proc = ProcessDirectory::open(&c.dir)?;
+                let anchor = proc.cwd(self_root, cwd)?;
+                let repo = self.repos.observe(cwd, &anchor, &mounts, deadline, now)?;
+                if !proc.still_at(start, cwd, self_ns.as_deref()) {
+                    return Err(Failure::Definite(reason::UNVERIFIED));
+                }
+                Ok(repo)
+            });
+            let home = self.roots.home.as_deref();
+            let project = cwd.as_ref().map_err(|e| *e).and_then(|cwd| {
+                // A verified worktree gives the same legacy display label as the
+                // closest .git marker. Retain the v1 fallback for name-only rows.
+                if let Ok(repo) = &location
+                    && let Some(tree) = repo.value.as_ref().and_then(|r| r.worktree.as_ref())
+                {
+                    return Ok(if home == Some(&tree.root) {
+                        Project::Home
+                    } else {
+                        Project::Repo(path_name(&tree.root))
+                    });
+                }
+                let key = (cwd.clone(), same_ns);
+                if let Some(known) = projects.get(&key) {
+                    return known.clone();
+                }
+                let result = resolve_project(cwd, same_ns, home, &mounts, &probe_link);
+                if projects.len() < 128 {
+                    projects.insert(key, result.clone());
+                }
+                result
+            });
+            let working_directory = Observed::from_result(
+                location.as_ref().map_err(|e| *e).and(cwd),
+                repository::SOURCE,
+                now,
+            );
+            let repository =
+                location.unwrap_or_else(|e| Observed::from_result(Err(e), repository::SOURCE, now));
 
             list.agents.push(Agent {
                 kind: c.kind,
@@ -216,12 +307,69 @@ impl AgentScanner {
                 ),
                 project: Observed::from_result(project, SOURCE, now),
                 container_id,
+                environment,
+                working_directory,
+                repository,
                 activity: Observed::unknown(SOURCE, reason::NOT_OBSERVABLE),
             });
         }
+        self.repos.finish();
         self.prev = seen;
         Ok(list)
     }
+}
+
+const DIRECTORY: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+struct ProcessDirectory(OwnedFd);
+
+impl ProcessDirectory {
+    fn open(path: &Path) -> Result<Self, Failure> {
+        openat(CWD, path, DIRECTORY | OFlags::NOFOLLOW, Mode::empty())
+            .map(Self)
+            .map_err(|e| classify(&e.into()))
+    }
+
+    fn link_is(&self, name: &str, value: &Path) -> bool {
+        readlinkat(&self.0, name, Vec::new())
+            .is_ok_and(|link| link.to_bytes() == value.as_os_str().as_bytes())
+    }
+
+    fn cwd(&self, own_root: Option<DirectoryId>, path: &Path) -> Result<OwnedFd, Failure> {
+        let unsafe_path = Failure::Definite(reason::UNVERIFIED);
+        if !self.link_is("cwd", path) || !self.link_is("root", Path::new("/")) {
+            return Err(unsafe_path);
+        }
+        let open =
+            |name| openat(&self.0, name, DIRECTORY, Mode::empty()).map_err(|e| classify(&e.into()));
+        if Some(DirectoryId::pinned(&open("root")?)?) != own_root {
+            return Err(unsafe_path);
+        }
+        open("cwd")
+    }
+
+    fn still_at(&self, start: u64, cwd: &Path, namespace: Option<&Path>) -> bool {
+        let stat = openat(
+            &self.0,
+            "stat",
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        );
+        let mut bytes = Vec::new();
+        stat.is_ok_and(|fd| File::from(fd).take(4096).read_to_end(&mut bytes).is_ok())
+            && parse_stat(&bytes)
+                .is_some_and(|s| s.start == start && !matches!(s.state, b'Z' | b'X'))
+            && namespace.is_some_and(|ns| self.link_is("ns/mnt", ns))
+            && self.link_is("root", Path::new("/"))
+            && self.link_is("cwd", cwd)
+    }
+}
+
+fn path_name(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or(p.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 struct Stat {
@@ -371,12 +519,6 @@ pub fn resolve_project(
     probe: Probe<'_>,
 ) -> Result<Project, Failure> {
     const UNVERIFIED: Failure = Failure::Definite(reason::UNVERIFIED);
-    let name = |p: &Path| {
-        p.file_name()
-            .unwrap_or(p.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-    };
     let is_home = |p: &Path| same_ns && home == Some(p);
     if is_home(cwd) {
         return Ok(Project::Home);
@@ -386,7 +528,7 @@ pub fn resolve_project(
         return if deleted {
             Err(UNVERIFIED)
         } else {
-            Ok(Project::Dir(name(cwd)))
+            Ok(Project::Dir(path_name(cwd)))
         };
     }
     // Noneは経路が無いことを表す
@@ -411,16 +553,16 @@ pub fn resolve_project(
     if deleted && look(cwd)?.is_none() {
         return Ok(Project::Deleted);
     }
-    for dir in cwd.ancestors() {
+    for dir in cwd.ancestors().take(48) {
         if look(&dir.join(".git"))?.is_some() {
             return Ok(if is_home(dir) {
                 Project::Home
             } else {
-                Project::Repo(name(dir))
+                Project::Repo(path_name(dir))
             });
         }
     }
-    Ok(Project::Dir(name(cwd)))
+    Ok(Project::Dir(path_name(cwd)))
 }
 
 pub fn container_id(cgroup: &str) -> Option<String> {

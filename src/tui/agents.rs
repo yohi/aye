@@ -1,12 +1,16 @@
 use super::{
     app::{AgentSort, AgentView, App},
     widgets::{
-        ACCENT, Column, DIM, Page, Panel, SELECTED, STANDARD, field, list_row, missing, panel,
-        status_style, table_header, table_row, worded,
+        ACCENT, Column, DIM, Page, Panel, SELECTED, STANDARD, field, field_wrapped, list_row,
+        missing, panel, status_style, table_header, table_row, worded,
     },
 };
 use crate::{
-    collect::agents::Agent,
+    collect::{
+        agents::{Agent, Environment},
+        repository::{DirectoryId, Repository, WorktreeId},
+    },
+    model::{Observed, Status},
     store::Snapshot,
     view::{
         Row, agent_rows, clean, fmt_bytes, fmt_duration, no_agents_message, percent, project_name,
@@ -20,20 +24,147 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Wrap},
 };
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GroupKey {
+    Repository(DirectoryId),
+    Worktree(DirectoryId, WorktreeId),
+}
+
+pub(super) struct Group<'a> {
+    pub key: GroupKey,
+    repo: &'a Repository,
+    agents: Vec<&'a Agent>,
+    cpu: Observed<f64>,
+    rss: Observed<u64>,
+}
+
+impl Group<'_> {
+    fn name(&self) -> String {
+        match self.key {
+            GroupKey::Worktree(..) => {
+                path_name(&self.repo.worktree.as_ref().expect("worktree group").root)
+            }
+            GroupKey::Repository(_) => path_name(&self.repo.root),
+        }
+    }
+
+    fn kinds(&self) -> String {
+        self.agents
+            .iter()
+            .map(|a| a.kind.name())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn worktrees(&self) -> BTreeMap<WorktreeId, &Repository> {
+        self.agents
+            .iter()
+            .filter_map(|a| {
+                let repo = verified(a)?;
+                Some((repo.worktree.as_ref()?.id, repo))
+            })
+            .collect()
+    }
+
+    fn head(&self) -> &str {
+        let head = &self.repo.head;
+        if self
+            .agents
+            .iter()
+            .filter_map(|a| verified(a))
+            .all(|r| r.head == *head)
+        {
+            head.label()
+        } else {
+            "Changed during scan"
+        }
+    }
+}
+
+fn path_name(path: &Path) -> String {
+    clean(
+        &path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy(),
+    )
+}
+
+fn verified(agent: &Agent) -> Option<&Repository> {
+    agent
+        .repository
+        .value
+        .as_deref()
+        .filter(|_| agent.repository.status == Status::Ok && agent.environment == Environment::Host)
+}
+
+fn repository_entries(s: &Snapshot, worktree: bool) -> Vec<Entry<'_>> {
+    let mut groups = BTreeMap::<GroupKey, (&Repository, Vec<&Agent>)>::new();
+    let mut entries = Vec::new();
+    for agent in s.agents.value.iter().flat_map(|list| &list.agents) {
+        let identity = verified(agent).and_then(|repo| {
+            let key = if worktree {
+                GroupKey::Worktree(repo.id, repo.worktree.as_ref()?.id)
+            } else {
+                GroupKey::Repository(repo.id)
+            };
+            Some((key, repo))
+        });
+        if let Some((key, repo)) = identity {
+            groups
+                .entry(key)
+                .or_insert_with(|| (repo, Vec::new()))
+                .1
+                .push(agent);
+        } else {
+            entries.push(Entry::Unknown(agent));
+        }
+    }
+    entries.extend(groups.into_iter().map(|(key, (repo, agents))| {
+        let cpu = total(&agents.iter().map(|a| &a.cpu_percent).collect::<Vec<_>>());
+        let rss = total(&agents.iter().map(|a| &a.rss_bytes).collect::<Vec<_>>());
+        Entry::Group(Group {
+            key,
+            repo,
+            agents,
+            cpu,
+            rss,
+        })
+    }));
+    entries
+}
+
+pub(super) fn find_group(s: &Snapshot, key: GroupKey) -> Option<Group<'_>> {
+    repository_entries(s, matches!(key, GroupKey::Worktree(..)))
+        .into_iter()
+        .find_map(|entry| match entry {
+            Entry::Group(group) if group.key == key => Some(group),
+            _ => None,
+        })
+}
 
 /// Expanded containers retain their process rows immediately below the group.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Entry<'a> {
     Top(Row<'a>),
     Child(&'a Agent),
+    Group(Group<'a>),
+    Unknown(&'a Agent),
 }
 
 impl Entry<'_> {
     pub fn agent(&self) -> Option<&Agent> {
         match self {
-            Self::Top(Row::Agent(a)) | Self::Child(a) => Some(a),
-            Self::Top(Row::Container { .. }) => None,
+            Self::Top(Row::Agent(a)) | Self::Child(a) | Self::Unknown(a) => Some(a),
+            Self::Top(Row::Container { .. }) | Self::Group(_) => None,
         }
     }
 
@@ -84,13 +215,10 @@ impl Entry<'_> {
                         seconds % 60
                     )
                 }),
-                if a.container_id.is_some() {
-                    "Docker".into()
-                } else {
-                    "Host".into()
-                },
+                a.environment.label().into(),
                 a.ppid.to_string(),
             ],
+            Self::Group(_) | Self::Unknown(_) => unreachable!("group table uses its own columns"),
         }
     }
 }
@@ -128,8 +256,7 @@ pub(super) fn entries<'a>(
                 entries.extend(children);
             }
         }
-        AgentView::Process | AgentView::Project => {
-            // Project names are display labels, not repository identities.
+        AgentView::Process => {
             entries.extend(
                 s.agents
                     .value
@@ -139,60 +266,102 @@ pub(super) fn entries<'a>(
             );
             entries.sort_by(|a, b| entry_cmp(a, b, sort));
         }
+        AgentView::Project | AgentView::Worktree => {
+            entries = repository_entries(s, view == AgentView::Worktree);
+        }
     }
     if !filter.is_empty() {
         let needle = filter.to_lowercase();
         entries.retain(|entry| entry_search(entry).to_lowercase().contains(&needle));
+    }
+    if matches!(view, AgentView::Project | AgentView::Worktree) {
+        entries.sort_by(|a, b| entry_cmp(a, b, sort));
     }
     entries
 }
 
 fn entry_search(entry: &Entry<'_>) -> String {
     match entry {
-        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) => format!(
-            "{} {} {} {}",
-            agent.kind.name(),
-            agent.pid,
-            agent.ppid,
-            worded(&agent.project, project_name),
-        ),
+        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) | Entry::Unknown(agent) => {
+            agent_search(agent)
+        }
         Entry::Top(Row::Container { label, agents, .. }) => format!(
             "{label} {}",
             agents
                 .iter()
-                .map(|agent| format!(
-                    "{} {}",
-                    agent.kind.name(),
-                    worded(&agent.project, project_name)
-                ))
+                .map(|agent| agent_search(agent))
                 .collect::<Vec<_>>()
                 .join(" "),
         ),
+        Entry::Group(group) => group
+            .agents
+            .iter()
+            .map(|agent| agent_search(agent))
+            .collect::<Vec<_>>()
+            .join(" "),
     }
+}
+
+fn agent_search(agent: &Agent) -> String {
+    let mut text = format!(
+        "{} {} {} {} {}",
+        agent.kind.name(),
+        agent.pid,
+        agent.ppid,
+        worded(&agent.project, project_name),
+        agent.environment.label()
+    );
+    if let Some(repo) = verified(agent) {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            " {} {} {}",
+            repo.root.display(),
+            repo.head.label(),
+            repo.worktree
+                .as_ref()
+                .map_or(Path::new(""), |w| w.root.as_path())
+                .display()
+        );
+    }
+    text
 }
 
 fn entry_cmp(a: &Entry<'_>, b: &Entry<'_>, sort: AgentSort) -> Ordering {
     let cpu = |entry: &Entry<'_>| match entry {
-        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) => agent.cpu_percent.value,
+        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) | Entry::Unknown(agent) => {
+            agent.cpu_percent.value
+        }
         Entry::Top(Row::Container { cpu, .. }) => cpu.value,
+        Entry::Group(g) => g.cpu.value,
     };
     let rss = |entry: &Entry<'_>| match entry {
-        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) => agent.rss_bytes.value,
+        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) | Entry::Unknown(agent) => {
+            agent.rss_bytes.value
+        }
         Entry::Top(Row::Container { rss, .. }) => rss.value,
+        Entry::Group(g) => g.rss.value,
     };
     let name = |entry: &Entry<'_>| match entry {
-        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) => agent.kind.name().to_string(),
+        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) | Entry::Unknown(agent) => {
+            agent.kind.name().to_string()
+        }
         Entry::Top(Row::Container { label, .. }) => label.clone(),
+        Entry::Group(g) => g.name(),
     };
     let project = |entry: &Entry<'_>| match entry {
-        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) => worded(&agent.project, project_name),
+        Entry::Top(Row::Agent(agent)) | Entry::Child(agent) | Entry::Unknown(agent) => {
+            worded(&agent.project, project_name)
+        }
         Entry::Top(Row::Container { label, .. }) => label.clone(),
+        Entry::Group(g) => path_name(&g.repo.root),
     };
     match sort {
-        AgentSort::Cpu => cpu(b)
-            .unwrap_or_default()
-            .total_cmp(&cpu(a).unwrap_or_default()),
-        AgentSort::Memory => rss(b).unwrap_or_default().cmp(&rss(a).unwrap_or_default()),
+        AgentSort::Cpu => match (cpu(b), cpu(a)) {
+            (Some(b), Some(a)) => b.total_cmp(&a),
+            (b, a) => b.is_some().cmp(&a.is_some()),
+        },
+        AgentSort::Memory => rss(b).cmp(&rss(a)),
         AgentSort::Name => name(a).cmp(&name(b)),
         AgentSort::Project => project(a).cmp(&project(b)),
     }
@@ -217,18 +386,16 @@ fn marked(a: &Agent, project: String) -> String {
 
 pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     let detail = app.detail.and_then(|key| find_agent(s, key));
-    let rail = detail.is_some() && area.width >= STANDARD && area.height >= 9;
-    let [listing, detail_area] = if rail {
-        super::widgets::columns(area, [3, 2])
-    } else {
-        [area, area]
-    };
-
+    let group = app.group_detail.and_then(|key| find_group(s, key));
+    let open = detail.is_some() || group.is_some();
+    let [listing, detail_area] = detail_regions(area, open);
     if let Some(agent) = detail {
         detail_page(detail_area, s, agent).draw(f.buffer_mut(), app.selected.unwrap_or(0));
-        if !rail {
-            return;
-        }
+    } else if let Some(group) = &group {
+        group_page(detail_area, group).draw(f.buffer_mut(), app.selected.unwrap_or(0));
+    }
+    if open && listing == detail_area {
+        return;
     }
 
     let rows = entries(
@@ -238,14 +405,19 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
         app.agent_sort,
         &app.filter,
     );
-    let selected = detail.map_or(app.selected, |agent| {
+    let selected = if let Some(agent) = detail {
         rows.iter().position(|row| {
             row.agent()
                 .is_some_and(|a| (a.pid, a.start_ticks) == (agent.pid, agent.start_ticks))
         })
-    });
+    } else if let Some(group) = group {
+        rows.iter()
+            .position(|row| matches!(row, Entry::Group(g) if g.key == group.key))
+    } else {
+        app.selected
+    };
     let boxed = listing.height >= if listing.width < 76 { 10 } else { 9 };
-    let stacked_controls = boxed && listing.width < 76;
+    let stacked_controls = boxed && listing.width < 100;
     let controls_height = if stacked_controls {
         4
     } else if boxed {
@@ -267,12 +439,19 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     };
     draw_controls(f, controls, app, stacked_controls);
     if boxed {
-        let (count, note) = totals(s);
+        let (count, note) = totals(s, app.agent_view);
         f.render_widget(Paragraph::new(vec![count, note]), counts);
     }
 
+    let grouping = matches!(app.agent_view, AgentView::Project | AgentView::Worktree);
+    let worktrees = app.agent_view == AgentView::Worktree;
     let mut inner = if boxed {
-        panel(f.buffer_mut(), table, "Agent Processes")
+        let title = match app.agent_view {
+            AgentView::Project => "Repositories",
+            AgentView::Worktree => "Worktrees",
+            _ => "Agent Processes",
+        };
+        panel(f.buffer_mut(), table, title)
     } else {
         Rect::new(
             table.x + 1,
@@ -303,13 +482,11 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
         return;
     }
 
-    let mut cols = agent_columns(inner.width);
-    // Project mode is a project-first listing, without grouping by display name.
-    let mut order = [0, 1, 2, 3, 4, 5, 6, 7];
-    if app.agent_view == AgentView::Project {
-        cols[..3].rotate_right(1);
-        order[..3].rotate_right(1);
-    }
+    let cols = if grouping {
+        group_columns(inner.width, worktrees)
+    } else {
+        agent_columns(inner.width)
+    };
     if inner.height > 1 {
         f.render_widget(table_header(&cols), Rect { height: 1, ..inner });
         inner.y += 1;
@@ -317,13 +494,23 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     }
     let height = usize::from(inner.height);
     let first = selected.map_or(0, |i| (i + 1).saturating_sub(height));
+    let mut duplicate_names = BTreeMap::new();
+    for row in &rows {
+        if let Entry::Group(group) = row {
+            *duplicate_names.entry(group.name()).or_insert(0usize) += 1;
+        }
+    }
     for ((i, row), y) in rows
         .iter()
         .enumerate()
         .skip(first)
         .zip(inner.y..inner.bottom())
     {
-        let mut cells = row.row(inner.width);
+        let mut cells = if grouping {
+            group_cells(row, worktrees, cols[0].width, &duplicate_names)
+        } else {
+            row.row(inner.width)
+        };
         if let Entry::Top(Row::Container { id, .. }) = row
             && app.expanded.contains(*id)
         {
@@ -331,16 +518,116 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
         }
         let text = table_row(
             &cols,
-            order.map(|i| {
+            cells.iter().enumerate().map(|(i, cell)| {
                 let style = match i {
-                    6 if cells[i] == "Docker" => ACCENT,
-                    0 | 7 => DIM,
+                    _ if cell == "Docker" => ACCENT,
+                    0 | 7 if !grouping => DIM,
                     _ => Style::default(),
                 };
-                (cells[i].as_str(), style)
+                (cell.as_str(), style)
             }),
         );
         list_row(f.buffer_mut(), inner, y, text, selected == Some(i));
+    }
+}
+
+pub(super) fn detail_regions(area: Rect, open: bool) -> [Rect; 2] {
+    if open && area.width >= STANDARD && area.height >= 9 {
+        super::widgets::columns(area, [3, 2])
+    } else {
+        [area, area]
+    }
+}
+
+fn group_columns(width: u16, worktrees: bool) -> [Column; 8] {
+    let width = usize::from(width);
+    let rss = if width >= 28 { 7 } else { 0 };
+    let context = if width >= 53 { (width / 4).min(25) } else { 0 };
+    let related = if worktrees && width >= 78 {
+        (width / 5).min(24)
+    } else {
+        0
+    };
+    let env = if width >= 65 { 7 } else { 0 };
+    let count = if width >= 37 { 6 } else { 0 };
+    let trees = if !worktrees && width >= 60 { 9 } else { 0 };
+    let fixed = [count, 7, rss, trees, context, related, env];
+    let name = width
+        .saturating_sub(fixed.iter().filter(|&&n| n > 0).map(|n| n + 1).sum())
+        .min(27);
+    [
+        Column::text(if worktrees { "WORKTREE" } else { "REPOSITORY" }, name),
+        Column::number("AGENTS", count),
+        Column::number("CPU/1C", 7),
+        Column::number("RSS~", rss),
+        Column::number("WORKTREES", trees),
+        Column::text(if worktrees { "BRANCH" } else { "AGENT TYPES" }, context),
+        Column::text("REPOSITORY", related),
+        Column::text("ENV", env),
+    ]
+}
+
+fn group_cells(
+    row: &Entry<'_>,
+    worktrees: bool,
+    name_width: usize,
+    name_counts: &BTreeMap<String, usize>,
+) -> [String; 8] {
+    if let Entry::Group(group) = row {
+        let name = group.name();
+        let name = if name_counts.get(&name).is_some_and(|&count| count > 1) {
+            // Stable within the view and independent of sort/filter; full
+            // identities and paths remain available in the details.
+            let id = match group.key {
+                GroupKey::Repository(id) => id,
+                GroupKey::Worktree(_, id) => id.root,
+            };
+            let tag = format!(" #{:x}:{:x}", id.mount, id.inode);
+            let room = name_width.saturating_sub(tag.len());
+            if room >= 4 {
+                format!("{}{tag}", crate::view::fit_head(&name, room).trim_end())
+            } else {
+                name
+            }
+        } else {
+            name
+        };
+        [
+            name,
+            group.agents.len().to_string(),
+            short(&group.cpu, percent),
+            short(&group.rss, |n| fmt_bytes(*n)),
+            if worktrees {
+                String::new()
+            } else {
+                group.worktrees().len().to_string()
+            },
+            if worktrees {
+                clean(group.head())
+            } else {
+                group.kinds()
+            },
+            path_name(&group.repo.root),
+            "Host".into(),
+        ]
+    } else if let Entry::Unknown(agent) = row {
+        let label = if worktrees && verified(agent).is_some_and(|repo| repo.worktree.is_none()) {
+            "Bare"
+        } else {
+            "Unknown"
+        };
+        [
+            format!("{label} #{}", agent.pid),
+            "1".into(),
+            short(&agent.cpu_percent, percent),
+            short(&agent.rss_bytes, |n| fmt_bytes(*n)),
+            "—".into(),
+            agent.kind.name().into(),
+            worded(&agent.project, project_name),
+            agent.environment.label().into(),
+        ]
+    } else {
+        unreachable!("process entries use their own columns")
     }
 }
 
@@ -353,7 +640,7 @@ fn agent_columns(width: u16) -> [Column; 8] {
         56.. => 7,
         _ => 0,
     };
-    let host = if width >= 56 { 6 } else { 0 };
+    let host = if width >= 56 { 7 } else { 0 };
     let rss = if width >= 28 { 5 } else { 0 };
     let name = match width {
         132.. => 26,
@@ -362,7 +649,8 @@ fn agent_columns(width: u16) -> [Column; 8] {
     };
     let fixed = [pid, name, 6, rss, elapsed, host, parent];
     let project = width
-        .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count());
+        .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count())
+        .min(26);
     [
         Column::number("PID", pid),
         Column::text("AGENT", name),
@@ -379,6 +667,7 @@ fn draw_controls(f: &mut Frame, area: Rect, app: &App, stacked: bool) {
     let views = [
         (AgentView::Process, "Process"),
         (AgentView::Project, "Project"),
+        (AgentView::Worktree, "Worktree"),
         (AgentView::Agent, "Agent"),
         (AgentView::Container, "Container"),
     ];
@@ -424,7 +713,7 @@ fn draw_controls(f: &mut Frame, area: Rect, app: &App, stacked: bool) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn totals(s: &Snapshot) -> (Line<'static>, Line<'static>) {
+fn totals(s: &Snapshot, view: AgentView) -> (Line<'static>, Line<'static>) {
     let Some(list) = &s.agents.value else {
         return (
             Line::styled(missing(&s.agents), status_style(s.agents.status)),
@@ -439,12 +728,42 @@ fn totals(s: &Snapshot) -> (Line<'static>, Line<'static>) {
             format!("{live}+ partial live, {zombies}+ zombies")
         }
     });
-    let counts = if list.is_complete() && !list.agents.is_empty() {
+    let coverage = if matches!(view, AgentView::Project | AgentView::Worktree) {
+        let mut repos = BTreeSet::new();
+        let mut trees = BTreeSet::new();
+        let mut unidentified = 0;
+        for agent in &list.agents {
+            if let Some(repo) = verified(agent) {
+                repos.insert(repo.id);
+                if let Some(tree) = &repo.worktree {
+                    trees.insert((repo.id, tree.id));
+                }
+            } else {
+                unidentified += 1;
+            }
+        }
+        format!(
+            "{} repos / {} worktrees observed  ·  {unidentified} unverified  ·  {count}",
+            repos.len(),
+            trees.len()
+        )
+    } else if list.is_complete() && !list.agents.is_empty() {
         let host = list
             .agents
             .iter()
-            .filter(|a| a.container_id.is_none())
+            .filter(|a| a.environment == Environment::Host)
             .count();
+        let docker = list
+            .agents
+            .iter()
+            .filter(|a| a.environment == Environment::Docker)
+            .count();
+        let unknown = list.agents.len() - host - docker;
+        let unclassified = if unknown == 0 {
+            String::new()
+        } else {
+            format!(" / Unknown {unknown}")
+        };
         let cpu = total(
             &list
                 .agents
@@ -454,8 +773,7 @@ fn totals(s: &Snapshot) -> (Line<'static>, Line<'static>) {
         );
         let rss = total(&list.agents.iter().map(|a| &a.rss_bytes).collect::<Vec<_>>());
         format!(
-            "{count}  ·  Host {host} / Docker {}  ·  CPU {}  ·  RSS ~{}",
-            list.agents.len() - host,
+            "{count}  ·  Host {host} / Docker {docker}{unclassified}  ·  CPU {}  ·  RSS ~{}",
             short(&cpu, percent),
             short(&rss, |n| fmt_bytes(*n))
         )
@@ -463,7 +781,7 @@ fn totals(s: &Snapshot) -> (Line<'static>, Line<'static>) {
         count
     };
     (
-        Line::raw(counts),
+        Line::raw(coverage),
         Line::styled(
             "CPU: 1 core = 100%   ·   RSS may include shared memory",
             DIM,
@@ -475,6 +793,7 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
     let mut lines = vec![
         field("PID:", a.pid.to_string()),
         field("PPID:", a.ppid.to_string()),
+        field("Start ticks:", a.start_ticks.to_string()),
         field("CPU (1 core):", worded(&a.cpu_percent, percent)),
         field("RSS:", worded(&a.rss_bytes, |n| fmt_bytes(*n))),
         field("Elapsed:", worded(&a.elapsed_secs, |n| fmt_duration(*n))),
@@ -492,9 +811,23 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
     if let Some(name) = container {
         lines.push(field("Container:", name));
     } else {
-        lines.push(field("Environment:", "Host".into()));
+        lines.push(field("Environment:", a.environment.label().into()));
     }
     lines.push(field("Activity:", worded(&a.activity, |a| clean(a))));
+    let width = area.width.saturating_sub(4);
+    lines.extend(field_wrapped(
+        "Working dir:",
+        worded(&a.working_directory, |p| p.display().to_string()),
+        width,
+    ));
+    lines.extend(field_wrapped(
+        "Repository:",
+        worded(&a.repository, |r| r.root.display().to_string()),
+        width,
+    ));
+    if let Some(repo) = a.repository.value.as_deref() {
+        repository_details(&mut lines, repo, width);
+    }
     let mut page = Page::new(area);
     page.row([1], |_| {
         [Panel::new(
@@ -502,5 +835,84 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
             lines,
         )]
     });
+    page
+}
+
+fn repository_details(lines: &mut Vec<Line<'static>>, repo: &Repository, width: u16) {
+    for (label, path) in [
+        ("Git dir:", &repo.git_dir),
+        ("Common dir:", &repo.common_dir),
+    ] {
+        lines.extend(field_wrapped(label, path.display().to_string(), width));
+    }
+    lines.extend(field_wrapped("HEAD:", repo.head.label().into(), width));
+    lines.extend(field_wrapped("Repository ID:", repo.id.label(), width));
+    if let Some(tree) = &repo.worktree {
+        lines.extend(field_wrapped(
+            "Worktree:",
+            tree.root.display().to_string(),
+            width,
+        ));
+        lines.extend(field_wrapped(
+            "Worktree ID:",
+            format!("{} / {}", tree.id.root.label(), tree.id.git_dir.label()),
+            width,
+        ));
+    } else {
+        lines.push(field("Worktree:", "Bare repository".into()));
+    }
+}
+
+pub(super) fn group_page(area: Rect, group: &Group<'_>) -> Page {
+    let is_worktree = matches!(group.key, GroupKey::Worktree(..));
+    let width = area.width.saturating_sub(4);
+    let mut lines = field_wrapped("Repository:", group.repo.root.display().to_string(), width);
+    lines.push(field("Agents observed:", group.agents.len().to_string()));
+    lines.push(field("CPU (1 core):", worded(&group.cpu, percent)));
+    lines.push(field(
+        "RSS estimate:",
+        worded(&group.rss, |n| fmt_bytes(*n)),
+    ));
+    lines.extend(field_wrapped("Agent types:", group.kinds(), width));
+    lines.push(Line::styled("RSS may include shared memory", DIM));
+    if is_worktree {
+        repository_details(&mut lines, group.repo, width);
+    } else {
+        lines.extend(field_wrapped(
+            "Common dir:",
+            group.repo.common_dir.display().to_string(),
+            width,
+        ));
+        lines.extend(field_wrapped(
+            "Repository ID:",
+            group.repo.id.label(),
+            width,
+        ));
+        let worktrees = group.worktrees();
+        lines.push(field("Worktrees observed:", worktrees.len().to_string()));
+        for repo in worktrees.into_values() {
+            if let Some(tree) = &repo.worktree {
+                lines.extend(field_wrapped(
+                    "Worktree:",
+                    format!("{} · {}", tree.root.display(), repo.head.label()),
+                    width,
+                ));
+            }
+        }
+    }
+    for agent in &group.agents {
+        lines.extend(field_wrapped(
+            "Process:",
+            format!("{} #{}", agent.kind.name(), agent.pid),
+            width,
+        ));
+    }
+    let title = if is_worktree {
+        "Worktree Details"
+    } else {
+        "Repository Details"
+    };
+    let mut page = Page::new(area);
+    page.row([1], |_| [Panel::new(title, lines)]);
     page
 }

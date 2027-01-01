@@ -283,6 +283,9 @@ pub fn agent(pid: u32, kind: AgentKind, cpu: Option<f64>, rss_mib: u64, project:
         rss_bytes: Observed::ok(rss_mib << 20, "proc", t),
         elapsed_secs: Observed::ok(3_700, "proc", t),
         project: Observed::ok(project, "proc", t),
+        environment: Environment::Host,
+        working_directory: Observed::pending("git metadata"),
+        repository: Observed::pending("git metadata"),
         container_id: None,
         activity: Observed::unknown("proc", reason::NOT_OBSERVABLE),
     }
@@ -316,6 +319,7 @@ pub fn snapshot() -> Snapshot {
             Project::Dir("work".into()),
         );
         a.container_id = Some(id.clone());
+        a.environment = Environment::Docker;
         agents.push(a);
     }
     agents.extend((1..=26).map(|n| {
@@ -343,6 +347,10 @@ pub fn snapshot() -> Snapshot {
     s.cpu_percent = Observed::ok(12.0, "proc", t);
     s.memory = Observed::ok(
         Memory {
+            free: Some(1024 * 1024 * 1024),
+            buffers: Some(64 * 1024 * 1024),
+            cached: Some(256 * 1024 * 1024),
+            reclaimable: Some(16 * 1024 * 1024),
             total: 60 << 30,
             used: 35 << 30,
             swap_total: 8 << 30,

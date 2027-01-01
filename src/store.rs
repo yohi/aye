@@ -9,7 +9,8 @@ use crate::{
         http::{Deadline, Endpoint},
         ollama::{LoadedModel, ollama_endpoint, read_loaded_models},
         resources::{
-            CpuMeter, Host, Memory, read_cpu_times, read_host, read_load, read_memory, read_uptime,
+            CpuSampler, CpuTopology, Host, LogicalCpu, Memory, architecture, read_host, read_load,
+            read_memory, read_topology, read_uptime,
         },
         storage::{Filesystem, MountTable, probe_link, read_filesystems, statvfs},
     },
@@ -30,8 +31,14 @@ pub struct Snapshot {
     pub schema_version: u32,
     pub taken_at_ms: u64,
     pub host: Observed<Host>,
+    #[serde(skip)]
+    pub architecture: Observed<String>,
+    #[serde(skip)]
+    pub topology: Observed<CpuTopology>,
     pub uptime_secs: Observed<f64>,
     pub cpu_percent: Observed<f64>,
+    #[serde(skip)]
+    pub logical_cpus: Observed<Vec<LogicalCpu>>,
     pub memory: Observed<Memory>,
     pub load: Observed<[f64; 3]>,
     pub filesystems: Observed<Vec<Filesystem>>,
@@ -51,8 +58,11 @@ impl Snapshot {
             schema_version: 1,
             taken_at_ms: now.unix_ms,
             host: Observed::pending("proc"),
+            architecture: Observed::pending("uname"),
+            topology: Observed::pending("sysfs"),
             uptime_secs: Observed::pending("proc"),
             cpu_percent: Observed::pending("proc"),
+            logical_cpus: Observed::pending("proc/stat"),
             memory: Observed::pending("proc"),
             load: Observed::pending("proc"),
             filesystems: Observed::pending("mountinfo"),
@@ -73,6 +83,8 @@ impl Snapshot {
                 mark_stale(&mut a.rss_bytes, why);
                 mark_stale(&mut a.elapsed_secs, why);
                 mark_stale(&mut a.project, why);
+                mark_stale(&mut a.working_directory, why);
+                mark_stale(&mut a.repository, why);
                 mark_stale(&mut a.activity, why);
             }
         });
@@ -84,8 +96,15 @@ impl Snapshot {
             schema_version: self.schema_version,
             taken_at_ms: now.unix_ms,
             host: self.host.aged(now, fast_ms),
+            architecture: self.architecture.clone(),
+            topology: self.topology.aged(now, slow_ms),
             uptime_secs: self.uptime_secs.aged(now, fast_ms),
             cpu_percent: self.cpu_percent.aged(now, fast_ms),
+            logical_cpus: aged_with(&self.logical_cpus, now, fast_ms, |cores, why| {
+                for core in cores {
+                    mark_stale(&mut core.usage, why);
+                }
+            }),
             memory: self.memory.aged(now, fast_ms),
             load: self.load.aged(now, fast_ms),
             filesystems: aged_with(&self.filesystems, now, fast_ms, |list, why| {
@@ -218,7 +237,12 @@ impl Store {
             config,
         });
         let (fast, slow) = (store.config.fast, store.config.slow);
-        store.spawn(RESOURCES, fast, CpuMeter::default(), Collector::RESOURCES);
+        store.spawn(
+            RESOURCES,
+            fast,
+            ResourceContext::default(),
+            Collector::RESOURCES,
+        );
         store.spawn(STORAGE, fast, (), Collector::STORAGE);
         let scanner = AgentScanner::new(store.config.roots.clone());
         let watch = CpuWatch::default();
@@ -323,16 +347,47 @@ fn fail<T: Clone>(target: &mut Observed<T>) {
     target.update(Err(Failure::Definite(reason::INTERNAL)), Stamp::default());
 }
 
-impl Collector<CpuMeter> {
+#[derive(Default)]
+struct ResourceContext {
+    cpu: CpuSampler,
+    topology_sample: Option<(Vec<u32>, Stamp)>,
+    architecture_sampled: bool,
+}
+
+impl Collector<ResourceContext> {
     const RESOURCES: Self = Self {
-        collect: |meter, config| {
+        collect: |context, config| {
             let (roots, now) = (&config.roots, config.clock.now());
-            let cpu = read_cpu_times(roots).map(|times| meter.observe(times, now));
+            let (cpu, cores) = context.cpu.sample(roots, now);
+            let arch =
+                (!std::mem::replace(&mut context.architecture_sampled, true)).then(architecture);
             let memory = read_memory(roots);
             let load = read_load(roots);
             let uptime = read_uptime(roots);
             let mounts = MountTable::read(roots);
             let mounts = mounts.as_ref().map_err(|e| *e);
+            let topology = match &cores {
+                Ok(cores) => {
+                    let ids = cores.iter().map(|c| c.id).collect::<Vec<_>>();
+                    let refresh = context
+                        .topology_sample
+                        .as_ref()
+                        .is_none_or(|(previous, at)| {
+                            *previous != ids
+                                || u128::from(now.boot_ms.saturating_sub(at.boot_ms))
+                                    >= config.slow.as_millis()
+                        });
+                    refresh.then(|| {
+                        let result = mounts.and_then(|mounts| read_topology(roots, mounts, &ids));
+                        context.topology_sample = Some((ids, now));
+                        result
+                    })
+                }
+                Err(e) => {
+                    context.topology_sample = None;
+                    Some(Err(*e))
+                }
+            };
             let host = mounts.and_then(|mounts| read_host(roots, mounts, &probe_link));
             let gpus = mounts.and_then(|mounts| read_gpus(roots, now, mounts, &probe_link));
             Box::new(move |state| {
@@ -352,6 +407,13 @@ impl Collector<CpuMeter> {
                     Ok(None) => s.cpu_percent = Observed::pending(s.cpu_percent.source),
                     Err(e) => s.cpu_percent.update(Err(e), now),
                 }
+                s.logical_cpus = Observed::from_result(cores, "proc/stat", now);
+                if let Some(result) = topology {
+                    s.topology = Observed::from_result(result, "sysfs", now);
+                }
+                if let Some(result) = arch {
+                    s.architecture.update(result, now);
+                }
                 s.memory.update(memory, now);
                 s.load.update(load, now);
                 s.uptime_secs.update(uptime, now);
@@ -359,10 +421,14 @@ impl Collector<CpuMeter> {
                 s.gpus.update(gpus, now);
             })
         },
-        panicked: |_| {
+        panicked: |context| {
+            *context = ResourceContext::default();
             Box::new(|state| {
                 let s = &mut state.snapshot;
                 fail(&mut s.cpu_percent);
+                fail(&mut s.logical_cpus);
+                fail(&mut s.topology);
+                fail(&mut s.architecture);
                 fail(&mut s.memory);
                 fail(&mut s.load);
                 fail(&mut s.uptime_secs);

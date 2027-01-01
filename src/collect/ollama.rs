@@ -38,7 +38,7 @@ pub struct LoadedModel {
 pub fn ollama_endpoint(ollama_host: Option<&str>) -> Endpoint {
     ollama_host
         .and_then(loopback_addr)
-        .map_or_else(|| Endpoint::Tcp(DEFAULT_ADDR), Endpoint::Tcp)
+        .map_or(Endpoint::Tcp(DEFAULT_ADDR), Endpoint::Tcp)
 }
 pub fn read_loaded_models(
     ep: &Endpoint,

@@ -71,6 +71,76 @@ fn memory_is_total_minus_available() {
     f.write("proc/meminfo", "MemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: 400 kB\nSwapTotal: 10 kB\nSwapFree: 4 kB\n");
     let m = read_memory(&f.roots()).unwrap();
     assert_eq!((m.total, m.used, m.swap_used), (1_024_000, 614_400, 6_144));
+    assert_eq!(m.free, Some(1024));
+    assert_eq!(m.cache(), None);
+}
+
+#[test]
+fn memory_cache_excludes_buffers_and_is_independent_of_used() {
+    let f = FakeRoot::new();
+    f.write("proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\nMemFree: 60 kB\nBuffers: 20 kB\nCached: 100 kB\nSReclaimable: 12 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
+    let m = read_memory(&f.roots()).unwrap();
+    assert_eq!(m.cache(), Some(112 * 1024));
+    assert_eq!(m.buffers, Some(20 * 1024));
+    assert_eq!(m.used, 600 * 1024);
+}
+
+#[test]
+fn logical_cpu_samples_reset_on_removal_or_decreasing_counters() {
+    let f = FakeRoot::new();
+    let mut sampler = CpuSampler::default();
+    let mut sample = |time, rows| {
+        f.write("proc/stat", rows);
+        sampler.sample(&f.roots(), at(time)).1.unwrap()
+    };
+    let first = sample(0, "cpu0 100 0 100 700 100 0 0 0\n");
+    assert_eq!(first[0].usage.status, Status::Pending);
+    let second = sample(
+        2000,
+        "cpu0 110 3 102 760 120 1 1 3 999\ncpu7 100 0 0 0 0 0 0 0\ncpu8 broken\n",
+    );
+    assert_eq!(second[0].usage.value.unwrap().busy, 20.0);
+    assert_eq!(second[0].usage.value.unwrap().user, 13.0);
+    assert_eq!(second[0].usage.value.unwrap().system, 4.0);
+    assert_eq!(second[0].usage.value.unwrap().idle, 60.0);
+    assert_eq!(second[0].usage.value.unwrap().iowait, 20.0);
+    assert_eq!(second[1].id, 7);
+    assert_eq!(second[1].usage.status, Status::Pending);
+    assert_eq!(second[2].usage.status, Status::Unavailable);
+    let third = sample(4000, "cpu0 109 3 103 800 120 1 1 3\n");
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].usage.status, Status::Pending);
+    let fourth = sample(
+        6000,
+        "cpu0 110 3 103 801 120 1 1 3\ncpu7 101 0 0 1 0 0 0 0\n",
+    );
+    assert_eq!(fourth[1].usage.status, Status::Pending);
+}
+
+#[test]
+fn topology_counts_online_siblings_and_packages_without_assuming_smt() {
+    let f = FakeRoot::new();
+    for (id, siblings, package) in [(0, "0,3", 0), (3, "0,3", 0), (5, "5", 0), (7, "7,9", 1)] {
+        f.write(
+            &format!("sys/devices/system/cpu/cpu{id}/topology/core_cpus_list"),
+            siblings,
+        );
+        f.write(
+            &format!("sys/devices/system/cpu/cpu{id}/topology/physical_package_id"),
+            &package.to_string(),
+        );
+    }
+    f.write("sys/bus/event_source/devices/cpu_core/cpus", "0,3");
+    f.write("sys/bus/event_source/devices/cpu_atom/cpus", "5,7,9");
+    let mounts = MountTable::read(&f.roots()).unwrap();
+    let mixed = read_topology(&f.roots(), &mounts, &[0, 3, 5, 7]).unwrap();
+    assert_eq!(mixed.physical_cores, 3);
+    assert_eq!(mixed.packages, Some(2));
+    assert_eq!(mixed.threads_per_core, 1..=2);
+    assert_eq!(mixed.hybrid_cores, Some((1, 2)));
+    let single = read_topology(&f.roots(), &mounts, &[0, 5, 7]).unwrap();
+    assert_eq!(single.threads_per_core, 1..=1);
+    assert!(read_topology(&f.roots(), &mounts, &[0, 3, 5, 7, 9]).is_err());
 }
 
 #[test]

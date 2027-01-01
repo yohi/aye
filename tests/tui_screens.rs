@@ -1,5 +1,13 @@
 mod support;
-use aye::{collect::agents::AgentList, model::*, tui::app::*};
+use aye::{
+    collect::{
+        agents::{AgentList, Environment},
+        repository::{DirectoryId, Head, Repository, Worktree, WorktreeId},
+        resources::{CpuTopology, CpuUsage, LogicalCpu},
+    },
+    model::*,
+    tui::app::*,
+};
 use ratatui::crossterm::event::{KeyCode::*, KeyEvent, KeyEventKind, KeyModifiers};
 use support::*;
 
@@ -8,6 +16,147 @@ fn on(screen: Screen) -> App {
         screen,
         ..Default::default()
     }
+}
+
+#[test]
+fn system_reports_topology_and_resources_scroll_to_high_cpu_ids() {
+    let mut s = snapshot();
+    s.architecture = Observed::ok("aarch64".into(), "uname", at(0));
+    s.topology = Observed::ok(
+        CpuTopology {
+            physical_cores: 20,
+            packages: Some(2),
+            threads_per_core: 1..=2,
+            hybrid_cores: Some((8, 12)),
+        },
+        "sysfs",
+        at(0),
+    );
+    let measured = CpuUsage {
+        busy: 64.0,
+        user: 50.0,
+        system: 14.0,
+        idle: 35.0,
+        iowait: 1.0,
+    };
+    s.logical_cpus = Observed::ok(
+        (0..72)
+            .map(|id| LogicalCpu {
+                id,
+                usage: if id == 1 {
+                    Observed::pending("proc/stat")
+                } else {
+                    Observed::ok(measured, "proc/stat", at(0))
+                },
+            })
+            .collect(),
+        "proc/stat",
+        at(0),
+    );
+    has(
+        &show(&on(Screen::System), &s, 120, 40),
+        &[
+            "aarch64",
+            "Physical cores: 20",
+            "Logical CPUs: 72",
+            "CPU packages: 2",
+            "1–2",
+            "P / E cores: 8 / 12",
+            "Buffers:",
+        ],
+    );
+    let mut app = on(Screen::Resources);
+    app.terminal_width = 80;
+    app.terminal_height = 24;
+    has(
+        &show(&app, &s, 80, 24),
+        &["Per-core CPU Usage", "CPU 00", "64%", "Pending"],
+    );
+    press(&mut app, &s, &[Down; 28]);
+    has(&show(&app, &s, 80, 24), &["CPU 71"]);
+    press(&mut app, &s, &[Down; 40]);
+    has(&show(&app, &s, 80, 24), &["Swap", "Cache:"]);
+}
+
+#[test]
+fn repository_and_worktree_modes_keep_verified_groups_separate_and_open_details() {
+    let mut s = snapshot();
+    let list = &mut s.agents.value.as_mut().unwrap().agents;
+    list.truncate(3);
+    for (index, agent) in list.iter_mut().enumerate() {
+        let repo = if index < 2 { 10 } else { 20 };
+        let id = |inode| DirectoryId {
+            mount: 1,
+            major: 8,
+            minor: 2,
+            inode,
+        };
+        let root = format!("/code/{index}/a-very-long-worktree-name-with-a-tail");
+        agent.cpu_percent = Observed::ok(40.0, "proc", at(0));
+        agent.environment = Environment::Host;
+        agent.container_id = None;
+        agent.repository = Observed::ok(
+            Repository {
+                id: id(repo),
+                root: format!("/code/{repo}/same-repo-name").into(),
+                git_dir: format!("{root}/.git").into(),
+                common_dir: format!("/code/{repo}/same-repo-name/.git").into(),
+                head: if index == 1 {
+                    Head::Detached
+                } else {
+                    Head::Branch("feature/long-branch-name-that-can-be-read-in-details".into())
+                },
+                worktree: Some(Worktree {
+                    id: WorktreeId {
+                        root: id(100 + index as u64),
+                        git_dir: id(200 + index as u64),
+                    },
+                    root: root.into(),
+                }),
+            }
+            .into(),
+            "git metadata",
+            at(0),
+        );
+    }
+    let mut app = on(Screen::Agents);
+    press(&mut app, &s, &[Char('v'), Char('v')]);
+    let repos = show(&app, &s, 120, 40);
+    assert_eq!(
+        repos
+            .lines()
+            .filter(|line| line.contains("same-repo-name"))
+            .count(),
+        2,
+        "{repos}"
+    );
+    has(&repos, &["80%", "40%", "WORKTREES"]);
+    press(&mut app, &s, &[Down, Enter]);
+    has(
+        &show(&app, &s, 120, 40),
+        &[
+            "Repository Details",
+            "/code/10/same-repo-name",
+            "Detached HEAD",
+        ],
+    );
+    press(&mut app, &s, &[Esc, Char('v')]);
+    let trees = show(&app, &s, 120, 40);
+    has(&trees, &["Worktrees", "Detached HEAD", "BRANCH"]);
+    press(
+        &mut app,
+        &s,
+        &[
+            Char('/'),
+            Char('d'),
+            Char('e'),
+            Char('t'),
+            Char('a'),
+            Char('c'),
+            Enter,
+        ],
+    );
+    assert_eq!(show(&app, &s, 120, 40).matches("40%").count(), 1);
 }
 fn has(t: &str, wants: &[&str]) {
     for w in wants {
@@ -254,7 +403,7 @@ fn agents_cycle_views_sorts_and_filter_without_merging_projects() {
     has(&text, &["2101", "2102", "Docker"]);
     assert!(!text.contains("lab-g"), "{text}");
 
-    press(&mut app, &s, &[Char('v'), Char('v'), Char('v')]);
+    press(&mut app, &s, &[Char('v'), Char('v'), Char('v'), Char('v')]);
     assert_eq!(app.agent_view, AgentView::Agent);
 
     press(&mut app, &s, &[Char('s')]);
@@ -332,7 +481,10 @@ fn system_and_resources_show_measured_and_unsupported_values() {
     let mut app = on(Screen::Resources);
     app.terminal_width = 80;
     app.terminal_height = 24;
-    has(&show(&app, &s, 80, 24), &["12%", "58% used", "Unsupported"]);
+    has(
+        &show(&app, &s, 80, 24),
+        &["12%", "58% used", "Per-core CPU Usage", "Pending"],
+    );
     press(&mut app, &s, &[Down; 30]);
     has(
         &show(&app, &s, 80, 24),
@@ -368,7 +520,7 @@ fn system_and_resources_show_sections_tables_and_graph_ranges() {
             "window → now · 10s avg",
             "Memory Usage",
             "Available: 25G",
-            "Cache: Unsupported",
+            "Cache: 272M",
             "Swap",
             "Load Average",
             "/nas",
@@ -423,7 +575,11 @@ fn system_storage_header_and_rows_share_order_at_wide_and_narrow_widths() {
         ["/nas", "nfs4", "unsup", "unsup", "unsup", "unsup"]
     );
 
-    let narrow = show(&on(Screen::System), &s, 40, 36);
+    let mut narrow_app = on(Screen::System);
+    narrow_app.terminal_width = 40;
+    narrow_app.terminal_height = 36;
+    press(&mut narrow_app, &s, &[Down; 8]);
+    let narrow = show(&narrow_app, &s, 40, 36);
     let narrow_header = narrow
         .lines()
         .find(|line| line.contains("TOTAL"))

@@ -380,7 +380,7 @@ fn draw_top_agents(
     let rank = if width >= 34 { 2 } else { 0 };
     let name = if width >= 42 { 14 } else { 11 };
     let project = if width >= 36 {
-        width.saturating_sub(name + rss + rank + 6 + 4)
+        width.saturating_sub(name + rss + rank + 6 + 4).min(25)
     } else {
         0
     };

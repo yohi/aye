@@ -3,13 +3,17 @@ use super::widgets::{
     missing, status_style, status_word, table_header, table_row, used_of, worded,
 };
 use crate::{
-    collect::storage::Filesystem,
+    collect::{resources::Memory, storage::Filesystem},
     history::History,
     model::{Observed, Status},
     store::Snapshot,
     view::{fit_head, fit_tail, fmt_bytes, fmt_duration, percent, short},
 };
-use ratatui::{layout::Rect, style::Style, text::Line};
+use ratatui::{
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+};
 use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
 
@@ -22,23 +26,16 @@ pub(super) fn system_page(area: Rect, s: &Snapshot) -> Page {
             field("Kernel:", worded(&s.host, |h| h.kernel.clone())),
             field("Hostname:", worded(&s.host, |h| h.hostname.clone())),
             field("Uptime:", uptime(s)),
-            field("Architecture:", "Unsupported".into()),
             field("Aye:", env!("CARGO_PKG_VERSION").into()),
         ],
     );
     let cpu = Panel::new("CPU", cpu_identity(s));
-    let memory = Panel::new(
-        "Memory",
-        vec![
-            field("Total:", worded(&s.memory, |m| fmt_bytes(m.total))),
-            field("Used:", worded(&s.memory, |m| fmt_bytes(m.used))),
-            field("Available:", available(s)),
-            field(
-                "Swap total:",
-                worded(&s.memory, |m| fmt_bytes(m.swap_total)),
-            ),
-        ],
-    );
+    let mut memory_lines = memory_fields(s, false);
+    memory_lines.push(field(
+        "Swap total:",
+        worded(&s.memory, |m| fmt_bytes(m.swap_total)),
+    ));
+    let memory = Panel::new("Memory", memory_lines);
     if area.width >= STANDARD {
         page.row([1, 1], |_| [system, cpu]);
     } else {
@@ -95,24 +92,8 @@ pub(super) fn resources_page(area: Rect, s: &Snapshot, h: &History, boot_ms: u64
         page.row([1], |[w]| [memory_chart(w)]);
     }
 
-    let cpu = Panel::new(
-        "CPU Detail",
-        vec![
-            field(
-                "Logical cores:",
-                worded(&s.host, |h| h.cpu_count.to_string()),
-            ),
-            field("Per-core usage:", "Unsupported".into()),
-        ],
-    );
-    let memory = Panel::new(
-        "Memory",
-        vec![
-            field("Used:", worded(&s.memory, |m| used_of(m.used, m.total))),
-            field("Available:", available(s)),
-            field("Cache:", "Unsupported".into()),
-        ],
-    );
+    page.row([1], |[width]| [core_usage(s, width)]);
+    let memory = Panel::new("Memory Details", memory_fields(s, true));
     let swap = Panel::new(
         "Swap",
         vec![
@@ -137,27 +118,41 @@ pub(super) fn resources_page(area: Rect, s: &Snapshot, h: &History, boot_ms: u64
             })),
         ],
     );
+    if width >= 80 {
+        let combined = Panel::new(
+            "Swap / Load Average",
+            vec![
+                field(
+                    "Swap used:",
+                    worded(&s.memory, |m| used_of(m.swap_used, m.swap_total)),
+                ),
+                field(
+                    "Swap free:",
+                    worded(&s.memory, |m| {
+                        fmt_bytes(m.swap_total.saturating_sub(m.swap_used))
+                    }),
+                ),
+                Line::styled("Load · 1 min / 5 min / 15 min", DIM),
+                field(
+                    "Load:",
+                    worded(&s.load, |[a, b, c]| format!("{a:.2}  {b:.2}  {c:.2}")),
+                ),
+            ],
+        );
+        page.row([1, 1], |_| [memory, combined]);
+    } else if width >= 60 {
+        page.row([2, 1, 1], |_| [memory, swap, load]);
+    } else {
+        page.row([1], |_| [memory]);
+        page.row([1, 1], |_| [swap, load]);
+    }
     if width >= WIDE {
-        page.row([1, 1, 1, 1], |_| [cpu, memory, swap, load]);
         page.row([3, 1], |[storage_width, _]| {
             [storage(s, storage_width, true), gpu(s)]
         });
-    } else if width >= 60 {
-        page.row([1, 1], |_| [cpu, memory]);
-        page.row([1, 1], |_| [swap, load]);
+    } else {
         page.row([1], |[w]| [storage(s, w, true)]);
         page.row([1], |_| [gpu(s)]);
-    } else {
-        for panel in [
-            cpu,
-            memory,
-            swap,
-            load,
-            storage(s, width.saturating_sub(4), true),
-            gpu(s),
-        ] {
-            page.row([1], |_| [panel]);
-        }
     }
     page
 }
@@ -166,19 +161,141 @@ fn uptime(s: &Snapshot) -> String {
     worded(&s.uptime_secs, |secs| fmt_duration(*secs as u64))
 }
 
-fn available(s: &Snapshot) -> String {
-    worded(&s.memory, |m| fmt_bytes(m.total.saturating_sub(m.used)))
+fn memory_fields(s: &Snapshot, ratio: bool) -> Vec<Line<'static>> {
+    let optional = |get: fn(&Memory) -> Option<u64>| {
+        if s.memory.value.as_ref().is_some_and(|m| get(m).is_none()) {
+            "Unavailable".into()
+        } else {
+            worded(&s.memory, |m| get(m).map_or_else(String::new, fmt_bytes))
+        }
+    };
+    let mut lines = vec![
+        field(
+            "Used:",
+            worded(&s.memory, |m| {
+                if ratio {
+                    used_of(m.used, m.total)
+                } else {
+                    fmt_bytes(m.used)
+                }
+            }),
+        ),
+        field(
+            "Available:",
+            worded(&s.memory, |m| fmt_bytes(m.total.saturating_sub(m.used))),
+        ),
+        field("Free:", optional(|m| m.free)),
+        field("Buffers:", optional(|m| m.buffers)),
+        field("Cached:", optional(|m| m.cached)),
+        field("SReclaimable:", optional(|m| m.reclaimable)),
+        field("Cache:", optional(Memory::cache)),
+    ];
+    if !ratio {
+        lines.insert(
+            0,
+            field("Total:", worded(&s.memory, |m| fmt_bytes(m.total))),
+        );
+    }
+    lines
+}
+
+fn core_usage(s: &Snapshot, width: u16) -> Panel {
+    let Some(cores) = s.logical_cpus.value.as_deref() else {
+        return Panel::new(
+            "Per-core CPU Usage",
+            vec![Line::styled(
+                missing(&s.logical_cpus),
+                status_style(s.logical_cpus.status),
+            )],
+        );
+    };
+    let width = usize::from(width);
+    let columns = (width / 25).clamp(1, 10);
+    let cell = width / columns;
+    let track = cell.saturating_sub(17).min(8);
+    let lines = cores
+        .chunks(columns)
+        .map(|cores| {
+            let mut spans = Vec::new();
+            for cpu in cores {
+                let usage = &cpu.usage;
+                let label = format!("CPU {:02} ", cpu.id);
+                let text = worded(usage, |u| percent(&u.busy));
+                let track = track.min(cell.saturating_sub(label.width() + text.width() + 3));
+                let mut used = label.width() + text.width();
+                spans.push(Span::styled(label, DIM));
+                if track > 0
+                    && let Some(value) = usage.value
+                {
+                    let (meter, style) = bar(value.busy, track);
+                    spans.push(Span::styled(format!("[{meter}] "), style));
+                    used += track + 3;
+                }
+                spans.push(Span::styled(text, status_style(usage.status)));
+                spans.push(Span::raw(" ".repeat(cell.saturating_sub(used))));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    Panel::new(observed_title("Per-core CPU Usage", &s.logical_cpus), lines)
 }
 
 fn cpu_identity(s: &Snapshot) -> Vec<Line<'static>> {
-    vec![
+    let packages = if s
+        .topology
+        .value
+        .as_ref()
+        .is_some_and(|t| t.packages.is_none())
+    {
+        "Unavailable".into()
+    } else {
+        worded(&s.topology, |t| {
+            t.packages.map(|n| n.to_string()).unwrap_or_default()
+        })
+    };
+    let mut lines = vec![
+        field("Architecture:", worded(&s.architecture, String::clone)),
         field("Model:", worded(&s.host, |h| h.cpu_model.clone())),
         field(
-            "Logical cores:",
-            worded(&s.host, |h| h.cpu_count.to_string()),
+            "Logical CPUs:",
+            if s.logical_cpus.value.is_some() {
+                worded(&s.logical_cpus, |cpu| cpu.len().to_string())
+            } else {
+                worded(&s.host, |h| h.cpu_count.to_string())
+            },
         ),
-        field("Physical cores:", "Unsupported".into()),
-    ]
+        field(
+            "Physical cores:",
+            worded(&s.topology, |t| t.physical_cores.to_string()),
+        ),
+        field("CPU packages:", packages),
+        field(
+            "Threads per core:",
+            worded(&s.topology, |t| {
+                let (min, max) = (t.threads_per_core.start(), t.threads_per_core.end());
+                if min == max {
+                    min.to_string()
+                } else {
+                    format!("{min}–{max}")
+                }
+            }),
+        ),
+    ];
+    if s.topology
+        .value
+        .as_ref()
+        .is_some_and(|t| t.hybrid_cores.is_some())
+    {
+        lines.push(field(
+            "P / E cores:",
+            worded(&s.topology, |t| {
+                t.hybrid_cores
+                    .map(|(p, e)| format!("{p} / {e}"))
+                    .unwrap_or_default()
+            }),
+        ));
+    }
+    lines
 }
 
 fn gpu(s: &Snapshot) -> Panel {
@@ -226,7 +343,9 @@ fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
     };
     let mount_width = |free, track| {
         let fixed = [filesystem, total, 6, free, 5, track];
-        width.saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count())
+        width
+            .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count())
+            .min(34)
     };
     let mut abbreviate_mount = false;
     if with_bar {
@@ -253,7 +372,9 @@ fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
         .filesystems
         .value
         .as_deref()
-        .filter(|_| abbreviate_mount && mount > 0)
+        .filter(|list| {
+            mount > 0 && (abbreviate_mount || list.iter().any(|fs| fs.mount.width() > mount))
+        })
         .map(|list| abbreviated_mount_labels(list, mount));
     let cols = [
         Column::text("MOUNT", mount),
@@ -301,6 +422,18 @@ fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
             ];
             table_row(&cols, cells)
         })),
+    }
+    if let (Some(labels), Some(list)) = (mount_labels, &s.filesystems.value) {
+        for (i, (label, fs)) in labels.iter().zip(list).enumerate() {
+            if label.trim_end() != crate::view::clean(&fs.mount) {
+                let label = format!("Mount #{}:", i + 1);
+                lines.extend(super::widgets::field_wrapped(
+                    &label,
+                    fs.mount.clone(),
+                    width as u16,
+                ));
+            }
+        }
     }
     Panel::new(observed_title("Storage", &s.filesystems), lines)
 }

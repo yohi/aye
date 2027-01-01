@@ -10,9 +10,9 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Padding, Paragraph, Widget},
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub(super) const DIM: Style = Style::new().fg(Color::DarkGray);
+pub(super) const DIM: Style = Style::new().fg(Color::Rgb(170, 188, 199));
 pub(super) const GRAPH: Style = Style::new().fg(Color::Cyan);
 pub(super) const MEMORY_GRAPH: Style = Style::new().fg(Color::Rgb(95, 174, 237));
 pub(super) const ACCENT: Style = Style::new().fg(Color::Rgb(34, 211, 201));
@@ -108,6 +108,29 @@ pub(super) fn field(label: &str, value: String) -> Line<'static> {
         Span::styled(format!("{label} "), DIM),
         Span::raw(crate::view::clean(&value)),
     ])
+}
+
+pub(super) fn field_wrapped(label: &str, value: String, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width).max(2);
+    if label.width() + 1 + value.width() <= width {
+        return vec![field(label, value)];
+    }
+    let mut lines = vec![Line::styled(label.to_owned(), DIM)];
+    let value = crate::view::clean(&value);
+    let mut start = 0;
+    let mut used = 0;
+    for (i, ch) in value.char_indices() {
+        let cells = ch.width().unwrap_or(0);
+        if used + cells > width {
+            lines.push(Line::raw(value[start..i].to_owned()));
+            (start, used) = (i, 0);
+        }
+        used += cells;
+    }
+    if start < value.len() {
+        lines.push(Line::raw(value[start..].to_owned()));
+    }
+    lines
 }
 
 pub(super) fn used_of(used: u64, total: u64) -> String {
@@ -397,7 +420,7 @@ pub(super) fn missing<T>(o: &Observed<T>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{GRAPH, graph_ascii, history_plot, status_style};
+    use super::{DIM, GRAPH, graph_ascii, history_plot, status_style};
     use crate::{history::Series, model::Status};
     use ratatui::style::Color;
 
@@ -432,7 +455,7 @@ mod tests {
         assert_eq!(status_style(Status::Pending).fg, Some(Color::Cyan));
         assert_eq!(status_style(Status::Stale).fg, Some(Color::Yellow));
         assert_eq!(status_style(Status::Unavailable).fg, Some(Color::Red));
-        assert_eq!(status_style(Status::Unsupported).fg, Some(Color::DarkGray));
+        assert_eq!(status_style(Status::Unsupported), DIM);
         assert_eq!(status_style(Status::Unknown).fg, Some(Color::Magenta));
         assert_eq!(status_style(Status::Ok).fg, Some(Color::Rgb(34, 211, 201)));
     }

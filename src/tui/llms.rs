@@ -105,7 +105,8 @@ fn draw_table(f: &mut Frame, area: Rect, s: &Snapshot, models: &[LoadedModel], s
     let context = if width >= 38 { 7 } else { 0 };
     let fixed = [size, 7, quant, context];
     let name = width
-        .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count());
+        .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count())
+        .min(32);
     let cols = [
         Column::text("MODEL", name),
         Column::number("SIZE", size),
