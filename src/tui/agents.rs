@@ -2,7 +2,7 @@ use super::{
     app::{AgentSort, AgentView, App},
     widgets::{
         ACCENT, Column, DIM, Page, Panel, SELECTED, STANDARD, field, field_wrapped, list_row,
-        missing, panel, status_style, table_header, table_row, worded,
+        missing, panel, severity_style, status_style, table_header, table_row, worded,
     },
 };
 use crate::{
@@ -11,10 +11,11 @@ use crate::{
         repository::{DirectoryId, Repository, WorktreeId},
     },
     model::{Observed, Status},
+    notices::{NoticeState, NoticeTarget},
     store::Snapshot,
     view::{
-        Row, agent_rows, clean, fmt_bytes, fmt_duration, no_agents_message, percent, project_name,
-        short, total,
+        Row, agent_rows, agent_warnings, clean, fmt_bytes, fmt_duration, no_agents_message,
+        percent, project_name, short, total, tree_cpu, tree_rss,
     },
 };
 use ratatui::{
@@ -38,14 +39,14 @@ pub enum GroupKey {
 
 pub(super) struct Group<'a> {
     pub key: GroupKey,
-    repo: &'a Repository,
-    agents: Vec<&'a Agent>,
-    cpu: Observed<f64>,
-    rss: Observed<u64>,
+    pub repo: &'a Repository,
+    pub agents: Vec<&'a Agent>,
+    pub cpu: Observed<f64>,
+    pub rss: Observed<u64>,
 }
 
 impl Group<'_> {
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         match self.key {
             GroupKey::Worktree(..) => {
                 path_name(&self.repo.worktree.as_ref().expect("worktree group").root)
@@ -64,7 +65,7 @@ impl Group<'_> {
             .join(", ")
     }
 
-    fn worktrees(&self) -> BTreeMap<WorktreeId, &Repository> {
+    pub fn worktrees(&self) -> BTreeMap<WorktreeId, &Repository> {
         self.agents
             .iter()
             .filter_map(|a| {
@@ -88,7 +89,7 @@ impl Group<'_> {
         }
     }
 
-    fn worktree_head(&self, id: WorktreeId) -> &str {
+    pub fn worktree_head(&self, id: WorktreeId) -> &str {
         let mut repos = self.agents.iter().filter_map(|agent| {
             let repo = verified(agent)?;
             (repo.worktree.as_ref()?.id == id).then_some(repo)
@@ -104,7 +105,7 @@ impl Group<'_> {
     }
 }
 
-fn path_name(path: &Path) -> String {
+pub(super) fn path_name(path: &Path) -> String {
     clean(
         &path
             .file_name()
@@ -113,7 +114,7 @@ fn path_name(path: &Path) -> String {
     )
 }
 
-fn verified(agent: &Agent) -> Option<&Repository> {
+pub(super) fn verified(agent: &Agent) -> Option<&Repository> {
     agent
         .repository
         .value
@@ -121,7 +122,7 @@ fn verified(agent: &Agent) -> Option<&Repository> {
         .filter(|_| agent.repository.status == Status::Ok && agent.environment == Environment::Host)
 }
 
-fn repository_entries(s: &Snapshot, worktree: bool) -> Vec<Entry<'_>> {
+pub(super) fn repository_entries(s: &Snapshot, worktree: bool) -> Vec<Entry<'_>> {
     let mut groups = BTreeMap::<GroupKey, (&Repository, Vec<&Agent>)>::new();
     let mut entries = Vec::new();
     for agent in s.agents.value.iter().flat_map(|list| &list.agents) {
@@ -180,6 +181,15 @@ impl Entry<'_> {
         match self {
             Self::Top(Row::Agent(a)) | Self::Child(a) | Self::Unknown(a) => Some(a),
             Self::Top(Row::Container { .. }) | Self::Group(_) => None,
+        }
+    }
+
+    /// The agents this row stands for
+    fn agents(&self) -> Vec<&Agent> {
+        match self {
+            Self::Top(Row::Container { agents, .. }) => agents.clone(),
+            Self::Group(group) => group.agents.clone(),
+            _ => self.agent().into_iter().collect(),
         }
     }
 
@@ -526,10 +536,23 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
         {
             cells[1] = cells[1].replacen('▸', "▾", 1);
         }
+        let severity = row
+            .agents()
+            .iter()
+            .flat_map(|a| agent_warnings(&s.notices, a))
+            .map(|n| n.severity)
+            .max();
+        let marked_cell = usize::from(!grouping);
+        if severity.is_some() {
+            cells[marked_cell] = format!("! {}", cells[marked_cell]);
+        }
         let text = table_row(
             &cols,
             cells.iter().enumerate().map(|(i, cell)| {
                 let style = match i {
+                    _ if i == marked_cell && severity.is_some() => {
+                        severity.map(severity_style).unwrap_or_default()
+                    }
                     _ if cell == "Docker" => ACCENT,
                     0 | 7 if !grouping => DIM,
                     _ => Style::default(),
@@ -635,7 +658,7 @@ fn group_cells(
     }
 }
 
-fn group_identity_tags(s: &Snapshot, worktrees: bool) -> BTreeMap<GroupKey, usize> {
+pub(super) fn group_identity_tags(s: &Snapshot, worktrees: bool) -> BTreeMap<GroupKey, usize> {
     let mut names = BTreeMap::<String, Vec<GroupKey>>::new();
     for entry in repository_entries(s, worktrees) {
         if let Entry::Group(group) = entry {
@@ -810,7 +833,22 @@ fn totals(s: &Snapshot, view: AgentView) -> (Line<'static>, Line<'static>) {
 }
 
 pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
-    let mut lines = vec![
+    let width = area.width.saturating_sub(4);
+    let mut lines = Vec::new();
+    for n in &s.notices {
+        let own = matches!(
+            n.target,
+            NoticeTarget::Agent { pid, start_ticks } if (pid, start_ticks) == (a.pid, a.start_ticks)
+        );
+        if own && n.state != NoticeState::Resolved {
+            let label = format!("{} {}:", n.severity.label(), n.state.label());
+            lines.extend(field_wrapped(&label, n.summary.clone(), width));
+            for evidence in &n.evidence {
+                lines.extend(field_wrapped("  -", evidence.clone(), width));
+            }
+        }
+    }
+    lines.extend([
         field("PID:", a.pid.to_string()),
         field("PPID:", a.ppid.to_string()),
         field("Start ticks:", a.start_ticks.to_string()),
@@ -818,7 +856,7 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
         field("RSS:", worded(&a.rss_bytes, |n| fmt_bytes(*n))),
         field("Elapsed:", worded(&a.elapsed_secs, |n| fmt_duration(*n))),
         field("Project:", marked(a, worded(&a.project, project_name))),
-    ];
+    ]);
     let id = a.container_id.as_deref();
     let container = id.and_then(|id| {
         agent_rows(s).into_iter().find_map(|row| match row {
@@ -834,7 +872,6 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
         lines.push(field("Environment:", a.environment.label().into()));
     }
     lines.push(field("Activity:", worded(&a.activity, |a| clean(a))));
-    let width = area.width.saturating_sub(4);
     lines.extend(field_wrapped(
         "Working dir:",
         worded(&a.working_directory, |p| p.display().to_string()),
@@ -848,6 +885,7 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
     if let Some(repo) = a.repository.value.as_deref() {
         repository_details(&mut lines, repo, width, None);
     }
+    process_details(&mut lines, a, width);
     let mut page = Page::new(area);
     page.row([1], |_| {
         [Panel::new(
@@ -856,6 +894,52 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
         )]
     });
     page
+}
+
+fn process_details(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16) {
+    lines.push(field("Executable:", a.exe_state.label().into()));
+    lines.push(field("Working dir state:", a.workdir_state.label().into()));
+    lines.extend(field_wrapped(
+        "Own:",
+        format!(
+            "CPU {} · RSS {}",
+            worded(&a.cpu_percent, percent),
+            worded(&a.rss_bytes, |n| fmt_bytes(*n))
+        ),
+        width,
+    ));
+    lines.extend(field_wrapped(
+        "Tree total (agent + descendants):",
+        format!(
+            "CPU {} · RSS~ {}",
+            worded(&tree_cpu(a), percent),
+            worded(&tree_rss(a), |n| fmt_bytes(*n))
+        ),
+        width,
+    ));
+    let mut heading = format!("{} descendant(s)", a.tree.nodes.len());
+    if a.tree.partial {
+        heading.push_str(" · partial: some processes could not be read");
+    }
+    if a.tree.truncated {
+        heading.push_str(" · truncated at the depth or node limit");
+    }
+    lines.extend(field_wrapped("Process tree:", heading, width));
+    for n in &a.tree.nodes {
+        lines.extend(field_wrapped(
+            &format!("{}└", "  ".repeat(usize::from(n.depth.saturating_sub(1)))),
+            format!(
+                "{} #{} {} · CPU {} · RSS {} · up {}",
+                n.comm,
+                n.pid,
+                n.state,
+                worded(&n.cpu_percent, percent),
+                worded(&n.rss_bytes, |n| fmt_bytes(*n)),
+                worded(&n.elapsed_secs, |n| fmt_duration(*n)),
+            ),
+            width,
+        ));
+    }
 }
 
 fn repository_details(

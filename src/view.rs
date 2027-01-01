@@ -1,10 +1,11 @@
 use crate::{
     alerts::Alert,
     collect::{
-        agents::{Agent, AgentList, Project},
+        agents::{Agent, AgentList, ProcessNode, Project},
         ollama::Placement,
     },
     model::{Observed, Status, reason},
+    notices::{Notice, NoticeState, NoticeTarget, Severity},
     store::Snapshot,
 };
 use std::{cmp::Ordering, collections::BTreeMap};
@@ -128,6 +129,30 @@ pub fn total<T: Clone + std::iter::Sum<T>>(values: &[&Observed<T>]) -> Observed<
     } else {
         Observed::unavailable(source, reason::PARTIAL)
     }
+}
+
+/// The agent and its descendants. A truncated or partly read tree has no total.
+pub fn tree_cpu(a: &Agent) -> Observed<f64> {
+    tree_total(a, &a.cpu_percent, |n| &n.cpu_percent)
+}
+
+/// May count shared memory more than once
+pub fn tree_rss(a: &Agent) -> Observed<u64> {
+    tree_total(a, &a.rss_bytes, |n| &n.rss_bytes)
+}
+
+fn tree_total<T: Clone + std::iter::Sum<T>>(
+    a: &Agent,
+    own: &Observed<T>,
+    of: impl Fn(&ProcessNode) -> &Observed<T>,
+) -> Observed<T> {
+    if a.tree.truncated || a.tree.partial {
+        return Observed::unavailable(own.source, reason::PARTIAL);
+    }
+    let values: Vec<_> = std::iter::once(own)
+        .chain(a.tree.nodes.iter().map(of))
+        .collect();
+    total(&values)
 }
 
 pub fn fmt_bytes(n: u64) -> String {
@@ -255,4 +280,48 @@ pub fn alert_line(alerts: &[Alert]) -> Option<String> {
         line.push_str(&format!(" (+{} more)", rest.len()));
     }
     Some(line)
+}
+
+/// Active Warning and Critical notices, in the order of the store
+pub fn active_warnings(notices: &[Notice]) -> impl Iterator<Item = &Notice> {
+    notices
+        .iter()
+        .filter(|n| n.state == NoticeState::Active && n.severity >= Severity::Warning)
+}
+
+/// The warnings of one agent
+pub fn agent_warnings<'a>(
+    notices: &'a [Notice],
+    agent: &Agent,
+) -> impl Iterator<Item = &'a Notice> {
+    let target = NoticeTarget::Agent {
+        pid: agent.pid,
+        start_ticks: agent.start_ticks,
+    };
+    active_warnings(notices).filter(move |n| n.target == target)
+}
+
+/// "! CRIT /data: no inodes available"
+pub fn notice_line(n: &Notice) -> String {
+    let mut line = format!("! {} {}", n.severity.label(), n.summary);
+    // Several CPU packages look alike without their labels
+    if let NoticeTarget::Sensor { label, .. } = &n.target {
+        if let Some(label) = label {
+            line.push_str(&format!(" · {}", clean(label)));
+        }
+        line.push_str(&format!(" ({})", n.threshold));
+    }
+    line
+}
+
+/// The most severe active warning, and how many more there are
+pub fn pinned_notice(notices: &[Notice]) -> Option<(Severity, String)> {
+    let mut warnings = active_warnings(notices);
+    let first = warnings.next()?;
+    let mut line = notice_line(first);
+    let more = warnings.count();
+    if more > 0 {
+        line.push_str(&format!(" (+{more} more)"));
+    }
+    Some((first.severity, line))
 }

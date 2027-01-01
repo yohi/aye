@@ -211,7 +211,7 @@ fn docker_keeps_only_id_and_name() {
         n.into_iter().collect::<Vec<_>>(),
         [("aaa".to_string(), "lab-g".to_string())]
     );
-    assert!(s.requests()[0].starts_with("GET /containers/json HTTP/1.1\r\n"));
+    assert!(s.requests()[0].starts_with("GET /containers/json?all=1 HTTP/1.1\r\n"));
 }
 
 #[test]

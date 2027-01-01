@@ -1,11 +1,13 @@
 use super::{
+    NetView, NoticeSort, ProjectSort, ServiceSort,
     agents::{self, Entry, GroupKey},
-    body_height, overview, resources,
+    body_height, item_page, network, overview, projects, resources, services,
 };
 use crate::{
-    collect::agents::Agent,
+    collect::{agents::Agent, repository::DirectoryId},
+    notices::{NoticeKind, NoticeTarget},
     store::Snapshot,
-    view::{Row, agent_rows},
+    view::{Row, agent_rows, pinned_notice},
 };
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -63,15 +65,22 @@ pub enum Screen {
     Resources,
     Agents,
     Llms,
+    Services,
+    Projects,
+    /// Network and alerts
+    Network,
 }
 
 /// 数字キーとTabの順
-const SCREENS: [Screen; 5] = [
+const SCREENS: [Screen; 8] = [
     Screen::Overview,
     Screen::System,
     Screen::Resources,
     Screen::Agents,
     Screen::Llms,
+    Screen::Services,
+    Screen::Projects,
+    Screen::Network,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +99,12 @@ pub enum Target {
     Group(GroupKey),
     /// モデル名
     Model(String),
+    /// Container ID
+    Service(String),
+    /// None is the row of the unverified agents
+    Project(Option<DirectoryId>),
+    Interface(String),
+    Notice(NoticeKind, NoticeTarget),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +119,8 @@ pub struct App {
     /// 詳細を開いたAgentの(pid, start_ticks)
     pub detail: Option<(u32, u64)>,
     pub group_detail: Option<GroupKey>,
+    /// The item whose details are open on Services, Projects or Network & Alerts
+    pub open: Option<Target>,
     /// 端末の行数。行で送る画面が、末尾より先へ進まないために使う。0は不明
     pub terminal_height: u16,
     /// 端末の幅。Overviewの高さを求めるために使う。0は不明で、縦積みとみなす
@@ -114,6 +131,12 @@ pub struct App {
     /// Agent一覧の文字列フィルター
     pub filter: String,
     pub filtering: bool,
+    pub service_sort: ServiceSort,
+    pub service_filter: String,
+    pub project_sort: ProjectSort,
+    pub net_view: NetView,
+    pub notice_sort: NoticeSort,
+    pub notice_filter: String,
 }
 
 impl App {
@@ -129,14 +152,14 @@ impl App {
             match key.code {
                 KeyCode::Enter => self.filtering = false,
                 KeyCode::Esc => {
-                    self.filter.clear();
+                    self.filter_mut().clear();
                     self.filtering = false;
                 }
                 KeyCode::Backspace => {
-                    self.filter.pop();
+                    self.filter_mut().pop();
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.filter.push(c);
+                    self.filter_mut().push(c);
                 }
                 _ => {}
             }
@@ -169,7 +192,26 @@ impl App {
             KeyCode::Char('/') if self.screen == Screen::Agents => {
                 self.filtering = true;
             }
-            KeyCode::Char(c @ '1'..='5') => self.go(SCREENS[c as usize - '1' as usize]),
+            KeyCode::Char('/') if self.open.is_none() && self.filters() => {
+                self.filtering = true;
+            }
+            KeyCode::Char('v') if self.screen == Screen::Network => {
+                self.net_view = self.net_view.next();
+                self.open = None;
+                self.deselect();
+            }
+            KeyCode::Char('s') if self.open.is_none() => {
+                match self.screen {
+                    Screen::Services => self.service_sort = self.service_sort.next(),
+                    Screen::Projects => self.project_sort = self.project_sort.next(),
+                    Screen::Network if self.net_view == NetView::Alerts => {
+                        self.notice_sort = self.notice_sort.next();
+                    }
+                    _ => {}
+                }
+                self.clamp(s);
+            }
+            KeyCode::Char(c @ '1'..='8') => self.go(SCREENS[c as usize - '1' as usize]),
             KeyCode::Tab => self.step(1),
             KeyCode::BackTab => self.step(SCREENS.len() - 1),
             KeyCode::Down => {
@@ -206,6 +248,14 @@ impl App {
             self.group_detail = None;
             self.deselect();
         }
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| !self.rows(s).contains(open))
+        {
+            self.open = None;
+            self.deselect();
+        }
         // 行を選ぶ画面と行で送る画面が入れ替わったら、selectedの意味が変わるので引き継がない
         if self.scrolls_lines(s) == self.target.is_some() {
             self.deselect();
@@ -225,7 +275,22 @@ impl App {
         self.screen = screen;
         self.detail = None;
         self.group_detail = None;
+        self.open = None;
         self.deselect();
+    }
+
+    fn filters(&self) -> bool {
+        self.screen == Screen::Services
+            || (self.screen == Screen::Network && self.net_view == NetView::Alerts)
+    }
+
+    /// The filter of the screen shown
+    fn filter_mut(&mut self) -> &mut String {
+        match self.screen {
+            Screen::Services => &mut self.service_filter,
+            Screen::Network => &mut self.notice_filter,
+            _ => &mut self.filter,
+        }
     }
 
     fn deselect(&mut self) {
@@ -251,7 +316,8 @@ impl App {
             .detail
             .take()
             .map(Target::Agent)
-            .or_else(|| self.group_detail.take().map(Target::Group));
+            .or_else(|| self.group_detail.take().map(Target::Group))
+            .or_else(|| self.open.take());
         match opened {
             Some(target) => {
                 let index = self.rows(s).iter().position(|row| *row == target);
@@ -265,10 +331,15 @@ impl App {
     fn scrolls_lines(&self, s: &Snapshot) -> bool {
         self.detail.is_some()
             || self.group_detail.is_some()
+            || self.open.is_some()
             || match self.screen {
                 Screen::System | Screen::Resources => true,
                 Screen::Overview => self.rows(s).is_empty(),
-                Screen::Agents | Screen::Llms => false,
+                Screen::Agents
+                | Screen::Llms
+                | Screen::Services
+                | Screen::Projects
+                | Screen::Network => false,
             }
     }
 
@@ -296,6 +367,10 @@ impl App {
             }
             (Screen::Agents, Target::Group(key)) => {
                 self.group_detail = Some(key);
+                self.deselect();
+            }
+            (Screen::Services | Screen::Projects | Screen::Network, target) => {
+                self.open = Some(target);
                 self.deselect();
             }
             _ => {}
@@ -329,6 +404,9 @@ impl App {
             .collect(),
             Screen::Llms => models.collect(),
             Screen::System | Screen::Resources => Vec::new(),
+            Screen::Services => services::keys(s, self),
+            Screen::Projects => projects::keys(s, self),
+            Screen::Network => network::keys(s, self),
         }
     }
 
@@ -338,8 +416,7 @@ impl App {
         let height = body_height(
             self.terminal_width,
             self.terminal_height,
-            self.screen,
-            !s.alerts.is_empty(),
+            pinned_notice(&s.notices).is_some(),
         );
         let area = Rect::new(0, 0, self.terminal_width, height);
         let group = self.group_detail.and_then(|key| agents::find_group(s, key));
@@ -351,8 +428,13 @@ impl App {
             (_, _, Screen::Resources) => {
                 resources::resources_page(area, s, &Default::default(), 0).height()
             }
-            (_, _, Screen::Overview) => overview::content_height(s, self.terminal_width),
+            (_, _, Screen::Overview) => overview::content_height(s, self.terminal_width, height),
             (_, _, Screen::Agents | Screen::Llms) => 0,
+            (_, _, Screen::Services | Screen::Projects | Screen::Network) => self
+                .open
+                .as_ref()
+                .and_then(|open| item_page(area, s, &Default::default(), 0, self.screen, open))
+                .map_or(0, |page| page.height()),
         };
         lines.saturating_sub(usize::from(height).max(1))
     }

@@ -7,6 +7,7 @@ use super::{
 use crate::{
     clock::Stamp,
     model::{Failure, MAX_GAP_MS, Observed, reason},
+    view::clean,
 };
 use rustix::{
     fd::OwnedFd,
@@ -14,7 +15,7 @@ use rustix::{
 };
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::File,
     io::{self, Read},
@@ -27,6 +28,8 @@ use std::{
 const SOURCE: &str = "proc";
 /// カーネルが、削除されたファイルへのリンク先に付ける接尾辞
 const DELETED: &[u8] = b" (deleted)";
+const MAX_TREE_DEPTH: u8 = 16;
+const MAX_TREE_NODES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +113,67 @@ pub struct Agent {
     pub repository: Observed<Arc<Repository>>,
     /// 常にUnknown
     pub activity: Observed<String>,
+    // Not part of CLI JSON v1.
+    #[serde(skip)]
+    pub exe_state: LinkState,
+    #[serde(skip)]
+    pub workdir_state: LinkState,
+    /// It has a controlling terminal
+    #[serde(skip)]
+    pub has_tty: bool,
+    /// CPU time over the whole lifetime, not a current or continuous value
+    #[serde(skip)]
+    pub lifetime_cpu_percent: Option<f64>,
+    #[serde(skip)]
+    pub state: char,
+    #[serde(skip)]
+    pub tree: ProcessTree,
+}
+
+/// Whether the file behind /proc/<pid>/exe or cwd still exists. The scanner
+/// cannot confirm a deletion, so it never reports Deleted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkState {
+    Present,
+    Deleted,
+    #[default]
+    Unknown,
+}
+
+impl LinkState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Present => "Present",
+            Self::Deleted => "Deleted",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// A descendant of an agent. Only comm is kept, never the command line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessNode {
+    pub pid: u32,
+    pub ppid: u32,
+    pub start_ticks: u64,
+    /// 1 is a child of the agent
+    pub depth: u8,
+    pub comm: String,
+    pub state: char,
+    pub rss_bytes: Observed<u64>,
+    pub cpu_percent: Observed<f64>,
+    pub elapsed_secs: Observed<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessTree {
+    /// Depth first, so depth is enough to indent. A nested agent and its
+    /// descendants are in that agent's tree only.
+    pub nodes: Vec<ProcessNode>,
+    /// The depth or node limit was reached
+    pub truncated: bool,
+    /// Some processes could not be read, so descendants may be missing
+    pub partial: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,12 +232,25 @@ impl AgentScanner {
             ..Default::default()
         };
         let mut found = Vec::new();
+        let mut procs: HashMap<u32, Stat> = HashMap::new();
+        let mut hidden = list.view_limited;
         for entry in std::fs::read_dir(&self.roots.proc).map_err(|e| classify(&e))? {
             let entry = entry.map_err(|e| classify(&e))?;
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
                 continue;
             };
-            match inspect(&entry.path(), pid) {
+            let stat = match std::fs::read(entry.path().join("stat")) {
+                Ok(bytes) => parse_stat(&bytes),
+                Err(e) if vanished(&e) => continue,
+                Err(_) => None,
+            };
+            let Some(stat) = stat else {
+                list.unreadable += 1;
+                hidden = true;
+                continue;
+            };
+            procs.insert(pid, stat.clone());
+            match inspect(&entry.path(), pid, stat) {
                 Seen::Agent(c) => found.push(c),
                 Seen::Zombie => list.zombies += 1,
                 Seen::Unreadable => list.unreadable += 1,
@@ -204,26 +281,94 @@ impl AgentScanner {
         let deadline = self.repos.begin();
         let mut projects: HashMap<_, Result<Project, Failure>> = HashMap::new();
         let mut seen = HashMap::new();
+        // Every process is sampled, so that a descendant has a previous value
+        let cpu: HashMap<u32, Observed<f64>> = procs
+            .iter()
+            .map(|(&pid, stat)| {
+                let key = (pid, stat.start);
+                let percent = self.prev.get(&key).and_then(|&(before, at)| {
+                    let ms = now.boot_ms.saturating_sub(at.boot_ms);
+                    let used = stat.ticks.checked_sub(before)?;
+                    (ms > 0 && ms <= MAX_GAP_MS)
+                        .then_some(used as f64 / hz as f64 / (ms as f64 / 1_000.0) * 100.0)
+                });
+                seen.insert(key, (stat.ticks, now));
+                let observed = percent.map_or_else(
+                    || Observed::pending(SOURCE),
+                    |p| Observed::ok(p, SOURCE, now),
+                );
+                (pid, observed)
+            })
+            .collect();
+        let rss =
+            |pages: u64| Observed::from_result(pages.checked_mul(page).ok_or(INVALID), SOURCE, now);
+        let elapsed = |start: u64| {
+            Observed::from_result(
+                uptime.map(|up| (up as u64).saturating_sub(start / hz)),
+                SOURCE,
+                now,
+            )
+        };
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (&pid, stat) in &procs {
+            children.entry(stat.ppid).or_default().push(pid);
+        }
+        for pids in children.values_mut() {
+            pids.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        let agent_pids: HashSet<u32> = found.iter().map(|c| c.pid).collect();
+        let tree = |root: u32| {
+            let mut tree = ProcessTree {
+                partial: hidden,
+                ..Default::default()
+            };
+            let mut visited = HashSet::from([root]);
+            let below = |pid: u32, depth: u8| {
+                children
+                    .get(&pid)
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| !agent_pids.contains(p))
+                    .map(move |&p| (p, depth))
+            };
+            let mut stack: Vec<(u32, u8)> = below(root, 1).collect();
+            while let Some((pid, depth)) = stack.pop() {
+                let Some(stat) = procs.get(&pid).filter(|_| visited.insert(pid)) else {
+                    continue;
+                };
+                if depth > MAX_TREE_DEPTH || tree.nodes.len() == MAX_TREE_NODES {
+                    tree.truncated = true;
+                    continue;
+                }
+                tree.nodes.push(ProcessNode {
+                    pid,
+                    ppid: stat.ppid,
+                    start_ticks: stat.start,
+                    depth,
+                    comm: clean(&stat.comm),
+                    state: char::from(stat.state),
+                    rss_bytes: rss(stat.rss_pages),
+                    cpu_percent: cpu[&pid].clone(),
+                    elapsed_secs: elapsed(stat.start),
+                });
+                stack.extend(below(pid, depth + 1));
+            }
+            tree
+        };
         for c in found {
             let Stat {
                 ppid,
                 ticks,
                 start,
                 rss_pages,
+                state,
+                tty,
                 ..
             } = c.stat;
-            let mut cpu_percent = Observed::pending(SOURCE);
-            if let Some(&(before, at)) = self.prev.get(&(c.pid, start)) {
-                let ms = now.boot_ms.saturating_sub(at.boot_ms);
-                if let Some(used) = ticks.checked_sub(before)
-                    && ms > 0
-                    && ms <= MAX_GAP_MS
-                {
-                    let percent = used as f64 / hz as f64 / (ms as f64 / 1_000.0) * 100.0;
-                    cpu_percent = Observed::ok(percent, SOURCE, now);
-                }
-            }
-            seen.insert((c.pid, start), (ticks, now));
+            let lifetime_cpu_percent = uptime.ok().and_then(|up| {
+                let secs = up - start as f64 / hz as f64;
+                (secs > 0.0).then_some(ticks as f64 / hz as f64 / secs * 100.0)
+            });
 
             let cgroup = std::fs::read(c.dir.join("cgroup")).ok();
             let container_id = cgroup
@@ -258,6 +403,9 @@ impl AgentScanner {
                 }
                 Ok(repo)
             });
+            let exe = std::fs::read_link(c.dir.join("exe")).ok();
+            let exe_state = link_state(exe.as_deref());
+            let workdir_state = link_state(cwd.as_deref().ok());
             let home = self.roots.home.as_deref();
             let project = cwd.as_ref().map_err(|e| *e).and_then(|cwd| {
                 // A verified worktree gives the same legacy display label as the
@@ -294,28 +442,36 @@ impl AgentScanner {
                 pid: c.pid,
                 ppid,
                 start_ticks: start,
-                cpu_percent,
-                rss_bytes: Observed::from_result(
-                    rss_pages.checked_mul(page).ok_or(INVALID),
-                    SOURCE,
-                    now,
-                ),
-                elapsed_secs: Observed::from_result(
-                    uptime.map(|up| (up as u64).saturating_sub(start / hz)),
-                    SOURCE,
-                    now,
-                ),
+                cpu_percent: cpu[&c.pid].clone(),
+                rss_bytes: rss(rss_pages),
+                elapsed_secs: elapsed(start),
                 project: Observed::from_result(project, SOURCE, now),
                 container_id,
                 environment,
                 working_directory,
                 repository,
                 activity: Observed::unknown(SOURCE, reason::NOT_OBSERVABLE),
+                exe_state,
+                workdir_state,
+                has_tty: tty,
+                lifetime_cpu_percent,
+                state: char::from(state),
+                tree: tree(c.pid),
             });
         }
         self.repos.finish();
         self.prev = seen;
         Ok(list)
+    }
+}
+
+/// A " (deleted)" suffix can be part of a real name, and telling the two apart
+/// needs a stat of the file itself, which nothing here can show beforehand to be
+/// on a local filesystem. So a deletion is never confirmed.
+fn link_state(target: Option<&Path>) -> LinkState {
+    match target {
+        Some(t) if !t.as_os_str().as_bytes().ends_with(DELETED) => LinkState::Present,
+        _ => LinkState::Unknown,
     }
 }
 
@@ -372,7 +528,10 @@ fn path_name(p: &Path) -> String {
         .into_owned()
 }
 
+#[derive(Clone)]
 struct Stat {
+    /// tty_nr is not 0
+    tty: bool,
     comm: String,
     state: u8,
     ppid: u32,
@@ -391,6 +550,7 @@ fn parse_stat(bytes: &[u8]) -> Option<Stat> {
     let number = |i: usize| fields.get(i)?.parse::<u64>().ok();
     Some(Stat {
         comm,
+        tty: fields.get(4)?.parse::<i64>().ok()? != 0,
         state: *fields.first()?.as_bytes().first()?,
         ppid: u32::try_from(number(1)?).ok()?,
         ticks: number(11)?.checked_add(number(12)?)?,
@@ -461,15 +621,7 @@ fn script_kind(cmdline: &[u8]) -> Option<AgentKind> {
         .map(|r| r.kind)
 }
 
-fn inspect(dir: &Path, pid: u32) -> Seen {
-    let stat = match std::fs::read(dir.join("stat")) {
-        Ok(bytes) => parse_stat(&bytes),
-        Err(e) if vanished(&e) => return Seen::Other,
-        Err(_) => None,
-    };
-    let Some(stat) = stat else {
-        return Seen::Unreadable;
-    };
+fn inspect(dir: &Path, pid: u32, stat: Stat) -> Seen {
     let by_comm = native_kind(stat.comm.as_bytes());
     if matches!(stat.state, b'Z' | b'X') {
         return if by_comm.is_some() {

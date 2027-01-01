@@ -3,8 +3,8 @@ use crate::{
     clock::{Clock, Stamp, SystemClock},
     collect::{
         Roots,
-        agents::{AgentList, AgentScanner},
-        docker::{DockerSource, docker_endpoint, read_container_names},
+        agents::{AgentList, AgentScanner, LinkState},
+        docker::{Container, DockerSource, docker_endpoint, read_containers},
         gpu::{Gpu, Npu, NpuSampler, read_gpus, read_npus},
         http::{Deadline, Endpoint},
         observe::{
@@ -20,10 +20,11 @@ use crate::{
             CpuSampler, CpuTopology, Host, LogicalCpu, Memory, architecture, read_host, read_load,
             read_memory, read_topology, read_uptime,
         },
-        storage::{Filesystem, MountTable, probe_link, read_filesystems, statvfs},
+        storage::{Filesystem, MountStat, MountTable, measure, probe_link, read_mounts},
     },
     history::History,
     model::{Failure, MAX_GAP_MS, Observed, Status, reason},
+    notices::{self, Notice, NoticeBook, NoticeState, NoticeTarget},
 };
 use serde::Serialize;
 use std::{
@@ -72,6 +73,21 @@ pub struct Snapshot {
     /// 常にUnsupported
     pub cloud_llm: Observed<String>,
     pub alerts: Vec<Alert>,
+    /// Running and stopped containers
+    #[serde(skip)]
+    pub containers: Observed<Vec<Container>>,
+    /// More containers exist than are listed
+    #[serde(skip)]
+    pub containers_truncated: bool,
+    /// Local filesystems and tmpfs, with inodes
+    #[serde(skip)]
+    pub mounts: Observed<Vec<MountStat>>,
+    /// More tmpfs mounts exist than are listed
+    #[serde(skip)]
+    pub mounts_truncated: bool,
+    /// Active first, then by severity and target
+    #[serde(skip)]
+    pub notices: Vec<Notice>,
 }
 
 impl Snapshot {
@@ -102,6 +118,11 @@ impl Snapshot {
             ollama: Observed::pending("ollama"),
             cloud_llm: Observed::unsupported("cloud", reason::NOT_SUPPORTED),
             alerts: Vec::new(),
+            containers: Observed::pending("docker"),
+            containers_truncated: false,
+            mounts: Observed::pending("mountinfo"),
+            mounts_truncated: false,
+            notices: Vec::new(),
         }
     }
 
@@ -116,13 +137,56 @@ impl Snapshot {
                 mark_stale(&mut a.working_directory, why);
                 mark_stale(&mut a.repository, why);
                 mark_stale(&mut a.activity, why);
+                a.exe_state = LinkState::Unknown;
+                a.workdir_state = LinkState::Unknown;
+                for n in &mut a.tree.nodes {
+                    mark_stale(&mut n.cpu_percent, why);
+                    mark_stale(&mut n.rss_bytes, why);
+                    mark_stale(&mut n.elapsed_secs, why);
+                }
             }
         });
         let alerts_hold = agents.status == Status::Ok
             && agents
                 .observed_boot_ms
                 .is_some_and(|at| now.boot_ms.saturating_sub(at) <= MAX_GAP_MS);
+        let mounts = aged_with(&self.mounts, now, fast_ms, |list, why| {
+            for m in list {
+                mark_stale(&mut m.capacity, why);
+                mark_stale(&mut m.inodes, why);
+            }
+        });
+        let thermal = aged_with(&self.thermal, now, fast_ms, |thermal, why| {
+            for t in &mut thermal.temps {
+                mark_stale(&mut t.celsius, why);
+            }
+            for f in &mut thermal.fans {
+                mark_stale(&mut f.rpm, why);
+            }
+            for g in &mut thermal.gpu_power {
+                mark_stale(&mut g.watts, why);
+            }
+        });
+        // A notice whose source is no longer current is not known to hold
+        let mut notices = self.notices.clone();
+        for n in &mut notices {
+            let current = match n.target {
+                NoticeTarget::Filesystem { .. } => mounts.status == Status::Ok,
+                NoticeTarget::Sensor { .. } => thermal.status == Status::Ok,
+                NoticeTarget::Agent { .. } => alerts_hold,
+            };
+            if !current && n.state == NoticeState::Active {
+                n.state = NoticeState::Unknown;
+            }
+        }
+        notices::sort(&mut notices);
         Self {
+            mounts,
+            thermal,
+            notices,
+            containers: self.containers.aged(now, slow_ms),
+            containers_truncated: self.containers_truncated,
+            mounts_truncated: self.mounts_truncated,
             schema_version: self.schema_version,
             taken_at_ms: now.unix_ms,
             host: self.host.aged(now, fast_ms),
@@ -178,17 +242,6 @@ impl Snapshot {
                 memory: self.pressure.memory.aged(now, fast_ms),
                 io: self.pressure.io.aged(now, fast_ms),
             },
-            thermal: aged_with(&self.thermal, now, fast_ms, |thermal, why| {
-                for t in &mut thermal.temps {
-                    mark_stale(&mut t.celsius, why);
-                }
-                for f in &mut thermal.fans {
-                    mark_stale(&mut f.rpm, why);
-                }
-                for g in &mut thermal.gpu_power {
-                    mark_stale(&mut g.watts, why);
-                }
-            }),
             power: aged_with(&self.power, now, fast_ms, |domains, why| {
                 for d in domains {
                     mark_stale(&mut d.watts, why);
@@ -307,6 +360,7 @@ struct State {
     snapshot: Snapshot,
     history: History,
     cycles: BTreeMap<&'static str, u32>,
+    notices: NoticeBook,
 }
 
 impl Store {
@@ -316,6 +370,7 @@ impl Store {
                 snapshot: Snapshot::empty(config.clock.now()),
                 history: History::default(),
                 cycles: BTreeMap::new(),
+                notices: NoticeBook::default(),
             }),
             changed: Condvar::new(),
             config,
@@ -568,13 +623,20 @@ impl Collector<(AgentScanner, CpuWatch)> {
                 // 一時的な失敗では、残っている前回の一覧から作り直す
                 let agents = s.agents.value.as_ref().map_or(&[][..], |l| &l.agents);
                 s.alerts = watch.alerts(agents, now.boot_ms);
+                state.notices.agents(&s.agents, watch, now);
+                s.notices = state.notices.list();
             })
         },
         panicked: |(_, watch)| {
             watch.reset();
             Box::new(|state| {
-                fail(&mut state.snapshot.agents);
-                state.snapshot.alerts.clear();
+                let s = &mut state.snapshot;
+                fail(&mut s.agents);
+                s.alerts.clear();
+                state
+                    .notices
+                    .agents(&s.agents, &CpuWatch::default(), Stamp::default());
+                s.notices = state.notices.list();
             })
         },
     };
@@ -638,6 +700,8 @@ impl Collector<ObserveContext> {
                 s.network.update(network, net_at);
                 s.pressure = pressure;
                 s.thermal.update(thermal, thermal_at);
+                state.notices.thermal(&s.thermal, thermal_at);
+                s.notices = state.notices.list();
                 s.power.update(power, power_at);
                 s.cpufreq.update(cpufreq, frequency_at);
             })
@@ -654,6 +718,8 @@ impl Collector<ObserveContext> {
                 fail(&mut s.thermal);
                 fail(&mut s.power);
                 fail(&mut s.cpufreq);
+                state.notices.thermal(&s.thermal, Stamp::default());
+                s.notices = state.notices.list();
             })
         },
     };
@@ -663,11 +729,33 @@ impl Collector<()> {
     const STORAGE: Self = Self {
         collect: |_, config| {
             let now = config.clock.now();
-            let result =
-                MountTable::read(&config.roots).map(|t| read_filesystems(&t, now, &statvfs));
-            Box::new(move |state| state.snapshot.filesystems.update(result, now))
+            let result = MountTable::read(&config.roots).map(|t| read_mounts(&t, now, &measure));
+            Box::new(move |state| {
+                let s = &mut state.snapshot;
+                let (filesystems, mounts, present) = match result {
+                    Ok(scan) => {
+                        s.mounts_truncated = scan.truncated;
+                        (Ok(scan.filesystems), Ok(scan.mounts), scan.present)
+                    }
+                    Err(e) => (Err(e), Err(e), Default::default()),
+                };
+                s.filesystems.update(filesystems, now);
+                s.mounts.update(mounts, now);
+                state.notices.storage(&s.mounts, &present, now);
+                s.notices = state.notices.list();
+            })
         },
-        panicked: |_| Box::new(|state| fail(&mut state.snapshot.filesystems)),
+        panicked: |_| {
+            Box::new(|state| {
+                let s = &mut state.snapshot;
+                fail(&mut s.filesystems);
+                fail(&mut s.mounts);
+                state
+                    .notices
+                    .storage(&s.mounts, &Default::default(), Stamp::default());
+                s.notices = state.notices.list();
+            })
+        },
     };
 
     const DOCKER: Self = Self {
@@ -678,11 +766,27 @@ impl Collector<()> {
                 .and_then(|mounts| docker_endpoint(&config.docker, &mounts, &probe_link))
                 .and_then(|endpoint| {
                     let deadline = Deadline::new(&*config.clock, config.http_timeout);
-                    read_container_names(&endpoint, &deadline)
+                    read_containers(&endpoint, &deadline)
                 });
-            Box::new(move |state| state.snapshot.container_names.update(result, now))
+            Box::new(move |state| {
+                let s = &mut state.snapshot;
+                let (containers, names) = match result {
+                    Ok(list) => {
+                        s.containers_truncated = list.truncated;
+                        (Ok(list.containers), Ok(list.names))
+                    }
+                    Err(e) => (Err(e), Err(e)),
+                };
+                s.containers.update(containers, now);
+                s.container_names.update(names, now);
+            })
         },
-        panicked: |_| Box::new(|state| fail(&mut state.snapshot.container_names)),
+        panicked: |_| {
+            Box::new(|state| {
+                fail(&mut state.snapshot.containers);
+                fail(&mut state.snapshot.container_names);
+            })
+        },
     };
 
     const OLLAMA: Self = Self {
@@ -769,6 +873,7 @@ mod tests {
             snapshot: Snapshot::empty(now),
             history: History::default(),
             cycles: BTreeMap::new(),
+            notices: NoticeBook::default(),
         };
 
         (Collector::RESOURCES.collect)(&mut context, &config)(&mut state);
@@ -884,6 +989,7 @@ mod observation_tests {
             snapshot: Snapshot::empty(Stamp::default()),
             history: History::default(),
             cycles: BTreeMap::new(),
+            notices: NoticeBook::default(),
         };
         (Collector::OBSERVATION.collect)(&mut context, &config)(&mut state);
         (Collector::OBSERVATION.collect)(&mut context, &config)(&mut state);
