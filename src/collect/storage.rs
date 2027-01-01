@@ -139,6 +139,21 @@ impl MountTable {
             else {
                 return current.path == Path::new("/");
             };
+            let Some(current_index) = self
+                .mounts
+                .iter()
+                .position(|candidate| candidate.id == current.id)
+            else {
+                return false;
+            };
+            if self.mounts.iter().skip(current_index + 1).any(|candidate| {
+                candidate.parent_id == parent.id
+                    && candidate.path != parent.path
+                    && candidate.path.starts_with(&parent.path)
+                    && current.path.starts_with(&candidate.path)
+            }) {
+                return false;
+            }
             current = parent;
         }
     }
@@ -398,6 +413,45 @@ mod tests {
         assert_eq!(
             table.verified_mount(Path::new("/work/child/project"), 11),
             None
+        );
+    }
+
+    #[test]
+    fn verified_mount_rejects_a_mount_covered_by_an_intermediate_ancestor() {
+        let table = MountTable {
+            mounts: vec![
+                Mount {
+                    id: 1,
+                    parent_id: 0,
+                    path: PathBuf::from("/"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/root".into(),
+                },
+                Mount {
+                    id: 10,
+                    parent_id: 1,
+                    path: PathBuf::from("/a/b/c"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/hidden".into(),
+                },
+                Mount {
+                    id: 11,
+                    parent_id: 1,
+                    path: PathBuf::from("/a/b"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/cover".into(),
+                },
+            ],
+            proc_hides_pids: None,
+        };
+
+        assert_eq!(table.verified_mount(Path::new("/a/b/c/project"), 10), None);
+        assert_eq!(
+            table.verified_mount(Path::new("/a/b/c/project"), 11),
+            Some(Path::new("/a/b"))
         );
     }
 }
