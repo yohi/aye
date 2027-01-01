@@ -18,7 +18,7 @@ use std::{
     cell::RefCell,
     collections::BTreeSet,
     fs::File,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -390,6 +390,35 @@ fn cpu_temperature_uses_the_sensor_thresholds() {
     assert_eq!(book.list()[0].state, NoticeState::Unknown);
     book.thermal(&thermal(Some(50.0), Some(80.0), None), at(2));
     assert_eq!(book.list()[0].state, NoticeState::Resolved);
+
+    // the state after a warning at 85 (high 80, critical 100)
+    let after = |celsius: f64, high, critical| {
+        let mut book = NoticeBook::default();
+        book.thermal(&thermal(Some(85.0), Some(80.0), Some(100.0)), at(0));
+        book.thermal(&thermal(Some(celsius), high, critical), at(1));
+        book.list()[0].state
+    };
+    use NoticeState::*;
+    // both thresholds lost: a low reading proves nothing either
+    assert_eq!(after(85.0, None, None), Unknown);
+    assert_eq!(after(50.0, None, None), Unknown);
+    // only "high" lost: 85 is below critical-10, but not below what warned
+    assert_eq!(after(85.0, None, Some(100.0)), Unknown);
+    assert_eq!(after(79.0, None, Some(100.0)), Resolved);
+    assert_eq!(after(79.0, Some(80.0), Some(100.0)), Resolved);
+
+    // an unknown period and a looser limit do not forget what warned
+    let mut book = NoticeBook::default();
+    book.thermal(&thermal(Some(99.0), Some(80.0), Some(100.0)), at(0));
+    book.thermal(&thermal(Some(95.0), None, None), at(1));
+    book.thermal(&thermal(Some(95.0), None, Some(100.0)), at(2));
+    book.thermal(&thermal(Some(85.0), None, Some(100.0)), at(3));
+    assert_eq!(book.list()[0].state, Unknown);
+    // a new episode after Resolved starts from its own limit
+    book.thermal(&thermal(Some(50.0), Some(80.0), None), at(4));
+    book.thermal(&thermal(Some(95.0), None, Some(100.0)), at(5));
+    book.thermal(&thermal(Some(85.0), None, Some(100.0)), at(6));
+    assert_eq!(book.list()[0].state, Resolved);
 }
 
 // ---- processes ----
@@ -410,8 +439,22 @@ fn deleted_link(f: &FakeRoot, pid: u32, name: &str) -> File {
     let suffixed = PathBuf::from(format!("{} (deleted)", real.display()));
     let rel = format!("home/gone-{pid}-{name} (deleted)");
     f.link(&rel, format!("/proc/self/fd/{}", held.as_raw_fd()));
-    f.link(&format!("proc/{pid}/{name}"), suffixed);
+    f.link(&format!("proc/{pid}/{name}"), &suffixed);
+    if name == "exe" {
+        maps(f, pid, "08:01", held.metadata().unwrap().ino(), &suffixed);
+    }
     held
+}
+
+/// The mapping of the executable, on the device of the fixture's "/" (8:1)
+fn maps(f: &FakeRoot, pid: u32, device: &str, inode: u64, path: &Path) {
+    f.write(
+        &format!("proc/{pid}/maps"),
+        &format!(
+            "55d000-55e000 r-xp 00000000 {device} {inode}          {}\n",
+            path.display()
+        ),
+    );
 }
 
 fn scan(f: &FakeRoot) -> AgentList {
@@ -453,7 +496,8 @@ fn a_deleted_suffix_alone_is_not_proof() {
         states,
         [
             (Unknown, Unknown),
-            (Deleted, Deleted),
+            // a deleted cwd cannot be checked without touching it
+            (Deleted, Unknown),
             (Unknown, Unknown),
             (Present, Present)
         ]
@@ -490,6 +534,42 @@ fn deleted_links_are_not_checked_across_namespaces_containers_or_unsafe_mounts()
             .agents
             .iter()
             .all(|a| a.workdir_state == LinkState::Unknown)
+    );
+}
+
+#[test]
+fn a_deleted_executable_needs_proof_that_it_is_on_a_local_filesystem() {
+    let f = FakeRoot::new();
+    let mut held = Vec::new();
+    for pid in 1..=6 {
+        f.proc(claude(pid));
+        held.push(deleted_link(&f, pid, "exe"));
+    }
+    let ino = |n: usize| held[n].metadata().unwrap().ino();
+    let path = |pid: u32| std::fs::read_link(f.path(&format!("proc/{pid}/exe"))).unwrap();
+    // a filesystem that mountinfo does not list, as after a lazy unmount
+    maps(&f, 2, "00:2f", ino(1), &path(2));
+    // a listed filesystem that is not local
+    maps(&f, 3, "00:09", ino(2), &path(3));
+    // no mapping to go by
+    std::fs::remove_file(f.path("proc/4/maps")).unwrap();
+    // the link leads somewhere else than what is mapped
+    maps(&f, 5, "08:01", ino(4) + 1, &path(5));
+    // one of the mappings of that name is elsewhere
+    let local = std::fs::read_to_string(f.path("proc/6/maps")).unwrap();
+    f.write(
+        "proc/6/maps",
+        &format!("{local}{}", local.replace("08:01", "00:2f")),
+    );
+    f.write(
+        "proc/self/mountinfo",
+        &format!("{MOUNTS}3 1 0:9 / /nas rw - nfs4 h:/ rw\n"),
+    );
+    let states: Vec<_> = scan(&f).agents.iter().map(|a| a.exe_state).collect();
+    use LinkState::*;
+    assert_eq!(
+        states,
+        [Deleted, Unknown, Unknown, Unknown, Unknown, Unknown]
     );
 }
 
@@ -863,7 +943,7 @@ fn sustained_cpu_keeps_the_existing_rule() {
 fn the_store_publishes_notices_once_and_ages_them_to_unknown() {
     let f = FakeRoot::new();
     f.proc(claude(5));
-    let _held = deleted_link(&f, 5, "cwd");
+    let _held = deleted_link(&f, 5, "exe");
     let s = Server::unix(
         f.path("home/d.sock"),
         ok_json(r#"[{"Id":"aaa","Names":["/lab-g"],"State":"exited"}]"#),
@@ -879,7 +959,7 @@ fn the_store_publishes_notices_once_and_ages_them_to_unknown() {
         snapshot
             .notices
             .into_iter()
-            .find(|n| n.kind == NoticeKind::DeletedWorkdir)
+            .find(|n| n.kind == NoticeKind::DeletedExecutable)
     };
     wait_until("notice", || ours().is_some());
     wait_until("containers", || store.snapshot().containers.value.is_some());

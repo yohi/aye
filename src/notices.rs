@@ -159,6 +159,8 @@ pub fn sort(notices: &mut [Notice]) {
 #[derive(Default)]
 pub struct NoticeBook {
     entries: BTreeMap<(NoticeKind, NoticeTarget), Notice>,
+    /// The lowest warning limit since each temperature notice began
+    temperature_limits: BTreeMap<NoticeTarget, f64>,
 }
 
 /// Fresh, and not a value kept over a failed read
@@ -224,14 +226,31 @@ impl NoticeBook {
                 (target, t)
             })
             .collect();
-        let found = sensors
+        let found: Vec<Notice> = sensors
             .iter()
             .filter_map(|(target, t)| temperature_finding(target, t))
             .collect();
+        for n in &found {
+            let key = (NoticeKind::CpuTemperature, n.target.clone());
+            let ongoing = self
+                .entries
+                .get(&key)
+                .is_some_and(|old| old.state != NoticeState::Resolved);
+            if let Some(limit) = sensors.get(&n.target).and_then(|t| warning_limit(t)) {
+                let kept = self.temperature_limits.get(&n.target).filter(|_| ongoing);
+                let limit = kept.map_or(limit, |k| k.min(limit));
+                self.temperature_limits.insert(n.target.clone(), limit);
+            }
+        }
+        // Cool enough only by a limit that still exists and by the one that warned:
+        // losing a threshold is not a lower temperature.
+        let limits = self.temperature_limits.clone();
         let cleared = |_, target: &NoticeTarget| {
-            sensors
-                .get(target)
-                .is_some_and(|t| current(&t.celsius).is_some())
+            sensors.get(target).is_some_and(|t| {
+                current(&t.celsius).is_some_and(|c| {
+                    warning_limit(t).is_some() && limits.get(target).is_none_or(|l| c < l)
+                })
+            })
         };
         self.settle(
             |kind| kind == NoticeKind::CpuTemperature,
@@ -392,12 +411,16 @@ fn storage_findings(target: &NoticeTarget, m: &MountStat) -> Vec<Notice> {
     found
 }
 
+/// "high" first, otherwise a little below "critical"
+fn warning_limit(t: &TempSensor) -> Option<f64> {
+    t.high.or(t.critical.map(|c| c - BELOW_CRITICAL))
+}
+
 fn temperature_finding(target: &NoticeTarget, t: &TempSensor) -> Option<Notice> {
     let celsius = *current(&t.celsius)?;
-    let warning = t.high.or(t.critical.map(|c| c - BELOW_CRITICAL));
     let (severity, limit) = level(
         celsius,
-        warning.unwrap_or(f64::INFINITY),
+        warning_limit(t).unwrap_or(f64::INFINITY),
         t.critical.unwrap_or(f64::INFINITY),
     )?;
     Some(notice(
