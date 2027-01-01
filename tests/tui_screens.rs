@@ -43,6 +43,46 @@ fn wide_resources_share_a_history_row_with_a_bounded_storage_bar() {
 }
 
 #[test]
+fn resources_storage_keeps_same_filesystem_mounts_distinct() {
+    let mut s = snapshot();
+    let filesystems = s.filesystems.value.as_mut().unwrap();
+    let mut second = filesystems[0].clone();
+    let usage = second.usage.value.as_mut().unwrap();
+    usage.used = 83 << 30;
+    usage.percent = 83.0;
+    second.usage.status = Status::Stale;
+    second.mount = "/srv/volumes/app-b".into();
+    filesystems[0].mount = "/srv/volumes/app-a".into();
+    filesystems[1].mount = "/srv/volumes/gone".into();
+    filesystems[1].fs_type = "ext4".into();
+    let mut nested = filesystems[0].clone();
+    nested.mount = "/srv/volumes/deeply/nested/archive".into();
+    filesystems.push(second);
+    filesystems.push(nested);
+
+    for width in [48, 60, 160] {
+        let text = show(&on(Screen::Resources), &s, width, 44);
+        for (mount, value) in [
+            ("/srv/volumes/app-a", "41%"),
+            ("/srv/volumes/app-b", "83%~"),
+            ("/srv/volumes/gone", "unsup"),
+            ("nested/archive", "41%"),
+        ] {
+            assert!(
+                text.lines().any(|line| line.contains(mount)
+                    && line.contains("ext4")
+                    && line.contains(value)),
+                "{width} columns: {mount} and {value} must appear on the same row\n{text}"
+            );
+        }
+        let header = text.lines().find(|line| line.contains("USE%")).unwrap();
+        has(header, &["MOUNT", "USE%"]);
+        assert_eq!(header.contains("USAGE BAR"), width == 160, "{header}");
+        assert_eq!(header.contains("FREE"), width >= 60, "{header}");
+    }
+}
+
+#[test]
 fn agent_controls_and_process_columns_are_distinct_rows() {
     let text = show(&on(Screen::Agents), &snapshot(), 120, 40);
     let controls = text.lines().find(|line| line.contains("View:")).unwrap();

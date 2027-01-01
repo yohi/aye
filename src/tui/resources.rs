@@ -6,9 +6,11 @@ use crate::{
     history::History,
     model::{Observed, Status},
     store::Snapshot,
-    view::{fmt_bytes, fmt_duration, percent, short},
+    view::{fit_tail, fmt_bytes, fmt_duration, percent, short},
 };
 use ratatui::{layout::Rect, style::Style, text::Line};
+use std::borrow::Cow;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn system_page(area: Rect, s: &Snapshot) -> Page {
     let mut page = Page::new(area);
@@ -208,22 +210,44 @@ fn gpu(s: &Snapshot) -> Panel {
 // One column definition drives both the headers and cells for the two Storage panels.
 fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
     let width = usize::from(width);
-    let track = match (with_bar, width) {
+    let mut track = match (with_bar, width) {
         (true, 90..) => 24,
         (true, 56..) => 16,
         (true, 44..) => 10,
         _ => 0,
     };
     let total = if width >= 32 { 6 } else { 0 };
-    let free = if width >= 38 { 6 } else { 0 };
+    let mut free = if width >= 38 { 6 } else { 0 };
     let filesystem = match width {
         48.. => 10,
         25.. => 5,
         _ => 0,
     };
-    let fixed = [filesystem, total, 6, free, 5, track];
-    let mount = width
-        .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count());
+    let mount_width = |free, track| {
+        let fixed = [filesystem, total, 6, free, 5, track];
+        width.saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count())
+    };
+    let mut abbreviate_mount = false;
+    if with_bar {
+        // Prioritize readable mount names over the bar and redundant free-space column.
+        let preferred = s
+            .filesystems
+            .value
+            .iter()
+            .flatten()
+            .map(|fs| fs.mount.width())
+            .max()
+            .unwrap_or(0)
+            .clamp("MOUNT".len(), 16);
+        if mount_width(free, track) < preferred {
+            abbreviate_mount = true;
+            track = 0;
+            if mount_width(free, track) < preferred {
+                free = 0;
+            }
+        }
+    }
+    let mount = mount_width(free, track);
     let cols = [
         Column::text("MOUNT", mount),
         Column::text(
@@ -256,8 +280,13 @@ fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
             } else {
                 status_style(fs.usage.status)
             };
+            let mount_name = if abbreviate_mount {
+                Cow::Owned(fit_tail(&fs.mount, mount))
+            } else {
+                Cow::Borrowed(fs.mount.as_str())
+            };
             let cells = [
-                (fs.mount.as_str(), Style::default()),
+                (mount_name.as_ref(), Style::default()),
                 (fs.fs_type.as_str(), DIM),
                 (&bytes(|u| u.total), DIM),
                 (&bytes(|u| u.used), Style::default()),
