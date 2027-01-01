@@ -11,9 +11,10 @@ use crate::{
     collect::docker::{Container, Health},
     model::Status,
     store::Snapshot,
-    view::clean,
+    view::{clean, fit_tail},
 };
 use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServiceSort {
@@ -203,16 +204,24 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     let list = listed(s, app);
     let [header, table, preview] =
         list_regions(area, 2.min(area.height.saturating_sub(2)), list.len());
-    let filter = match (app.filtering, app.service_filter.is_empty()) {
-        (true, _) => format!("/{}_", clean(&app.service_filter)),
-        (false, true) => "All".into(),
-        (false, false) => format!("/{}", clean(&app.service_filter)),
+    let filter = if !app.filtering && app.service_filter.is_empty() {
+        "All".into()
+    } else {
+        let cursor = if app.filtering { "_" } else { "" };
+        let input = format!("{}{cursor}", clean(&app.service_filter));
+        let room = usize::from(header.width).saturating_sub("Filter: /".len());
+        let input = if input.width() > room {
+            fit_tail(&input, room)
+        } else {
+            input
+        };
+        format!("/{input}")
     };
     let lines = vec![
         Line::styled(counts(s), status_style(s.containers.status)),
         Line::styled(
             format!(
-                "Sort: {}{}  Filter: {filter}  ·  systemd: not collected",
+                "Filter: {filter}  Sort: {}{}  ·  systemd: not collected",
                 app.service_sort.label(),
                 if app.service_sort == ServiceSort::Name {
                     " (running first)"

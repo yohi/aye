@@ -830,6 +830,64 @@ fn phase25_services_put_running_first_and_keep_stopped_filterable() {
 }
 
 #[test]
+fn compact_services_shows_filter_through_input_apply_and_clear() {
+    let mut s = rich();
+    s.containers = ok(vec![
+        container(0, "exited", Health::Unknown),
+        container(1, "created", Health::Unknown),
+        container(2, "running", Health::Healthy),
+    ]);
+    let mut app = on(Screen::Services, (36, 24));
+    press(&mut app, &s, &[Down]);
+    assert_eq!(app.target, Some(Target::Service(format!("{:064}", 2))));
+
+    for (query, visible, hidden) in [
+        ("stopped", &["svc-00", "svc-01"][..], "svc-02"),
+        ("VC-02", &["svc-02"][..], "svc-00"),
+    ] {
+        press(&mut app, &s, &[Char('/')]);
+        for c in query.chars() {
+            press(&mut app, &s, &[Char(c)]);
+        }
+        let editing = format!("Filter: /{query}_");
+        has(&show(&app, &s, 36, 24), &[&editing]);
+        press(&mut app, &s, &[Enter]);
+        let applied = show(&app, &s, 36, 24);
+        has(&applied, &[&format!("Filter: /{query}")]);
+        has(&applied, visible);
+        assert!(!applied.contains(&editing), "{applied}");
+        assert!(!applied.contains(hidden), "{applied}");
+        press(&mut app, &s, &[Char('/'), Esc]);
+        has(
+            &show(&app, &s, 36, 24),
+            &["Filter: All", "svc-00", "svc-02"],
+        );
+    }
+}
+
+#[test]
+fn compact_services_keeps_the_tail_and_cursor_of_a_long_filter() {
+    let s = rich();
+    let mut app = on(Screen::Services, (36, 24));
+    let query = format!("{}検索末尾", "日本語".repeat(20));
+    press(&mut app, &s, &[Char('/')]);
+    for c in query.chars() {
+        press(&mut app, &s, &[Char(c)]);
+    }
+    // The buffer helper prints a space for the second cell of a wide character.
+    let editing = show(&app, &s, 36, 24);
+    has(&editing, &["Filter: /…"]);
+    has(&editing.replace(' ', ""), &["検索末尾_"]);
+    press(&mut app, &s, &[Enter]);
+    let applied = show(&app, &s, 36, 24);
+    has(&applied, &["Filter: /…"]);
+    let cells = applied.replace(' ', "");
+    has(&cells, &["検索末尾"]);
+    assert!(!cells.contains("検索末尾_"), "{applied}");
+    assert_eq!(app.service_filter, query);
+}
+
+#[test]
 fn phase25_projects_keep_selected_repository_context_on_resize() {
     let s = rich();
     let mut app = on(Screen::Projects, (80, 24));
