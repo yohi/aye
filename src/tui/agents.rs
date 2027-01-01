@@ -2,12 +2,14 @@ use super::{
     app::{AgentSort, AgentView, App},
     widgets::{
         ACCENT, Column, DIM, Page, Panel, SELECTED, STANDARD, field, field_wrapped, list_row,
-        missing, panel, severity_style, status_style, table_header, table_row, worded,
+        master_detail, missing, panel, severity_style, status_style, table_area, table_header,
+        table_row, worded,
     },
 };
 use crate::{
     collect::{
         agents::{Agent, Environment},
+        docker::Container,
         repository::{DirectoryId, Repository, WorktreeId},
     },
     model::{Observed, Status},
@@ -248,6 +250,18 @@ impl Entry<'_> {
     }
 }
 
+pub(super) fn named_rows(s: &Snapshot) -> Vec<Row<'_>> {
+    let mut rows = agent_rows(s);
+    for row in &mut rows {
+        if let Row::Container { id, label, .. } = row
+            && let Some(c) = observed_container(s, id)
+        {
+            *label = observed_container_name(s, c);
+        }
+    }
+    rows
+}
+
 pub(super) fn entries<'a>(
     s: &'a Snapshot,
     expanded: &BTreeSet<String>,
@@ -258,7 +272,7 @@ pub(super) fn entries<'a>(
     let mut entries = Vec::new();
     match view {
         AgentView::Agent | AgentView::Container => {
-            let mut rows: Vec<_> = agent_rows(s).into_iter().map(Entry::Top).collect();
+            let mut rows: Vec<_> = named_rows(s).into_iter().map(Entry::Top).collect();
             if sort != AgentSort::Cpu {
                 rows.sort_by(|a, b| entry_cmp(a, b, sort));
             }
@@ -310,8 +324,10 @@ fn entry_search(entry: &Entry<'_>) -> String {
         Entry::Top(Row::Agent(agent)) | Entry::Child(agent) | Entry::Unknown(agent) => {
             agent_search(agent)
         }
-        Entry::Top(Row::Container { label, agents, .. }) => format!(
-            "{label} {}",
+        Entry::Top(Row::Container {
+            id, label, agents, ..
+        }) => format!(
+            "{label} {id} {}",
             agents
                 .iter()
                 .map(|agent| agent_search(agent))
@@ -409,6 +425,118 @@ fn marked(a: &Agent, project: String) -> String {
     }
 }
 
+fn observed_container<'a>(s: &'a Snapshot, id: &str) -> Option<&'a Container> {
+    let mut matches = s
+        .containers
+        .value
+        .as_ref()?
+        .iter()
+        .filter(|c| c.id == id && !id.is_empty());
+    let first = matches.next()?;
+    (matches.next().is_none() && !first.name.is_empty()).then_some(first)
+}
+
+fn observed_container_name(s: &Snapshot, container: &Container) -> String {
+    if s.containers.status == Status::Stale {
+        format!("{}~", container.name)
+    } else {
+        container.name.clone()
+    }
+}
+
+fn agent_preview(area: Rect, s: &Snapshot, a: &Agent) -> Page {
+    let mut page = Page::spaced(area);
+    page.row([1], |_| {
+        let mut lines = vec![
+            field(
+                "PID:",
+                format!("{} · state {} · {}", a.pid, a.state, a.environment.label()),
+            ),
+            field(
+                "CPU / RSS:",
+                format!(
+                    "{} · {}",
+                    worded(&a.cpu_percent, percent),
+                    worded(&a.rss_bytes, |n| fmt_bytes(*n))
+                ),
+            ),
+            field("Elapsed:", worded(&a.elapsed_secs, |n| fmt_duration(*n))),
+            field("Project:", marked(a, worded(&a.project, project_name))),
+        ];
+        if let Some(repo) = verified(a) {
+            lines.push(field("Repository:", repo.root.display().to_string()));
+            lines.push(field("Head:", repo.head.label().into()));
+            lines.push(field(
+                "Worktree:",
+                repo.worktree.as_ref().map_or_else(
+                    || "Bare repository".into(),
+                    |tree| tree.root.display().to_string(),
+                ),
+            ));
+        } else {
+            lines.push(field("Repository:", missing(&a.repository)));
+        }
+        if let Some(id) = a.container_id.as_deref() {
+            lines.push(field("Container:", container_name(s, id)));
+        }
+        if let Some(n) = agent_warnings(&s.notices, a).next() {
+            lines.push(Line::styled(clean(&n.summary), severity_style(n.severity)));
+        }
+        [Panel::new(
+            format!("Agent Details: {}", a.kind.name()),
+            lines,
+        )]
+    });
+    let limit = usize::from(area.height)
+        .saturating_sub(page.height() + 4)
+        .min(12);
+    page.row([1], |[width]| {
+        let mut lines = Vec::new();
+        process_tree_lines(&mut lines, a, width, limit);
+        [Panel::new("Process Tree", lines)]
+    });
+    page
+}
+
+fn container_name(s: &Snapshot, id: &str) -> String {
+    observed_container(s, id).map_or_else(
+        || crate::view::container_label(id, &s.container_names),
+        |c| observed_container_name(s, c),
+    )
+}
+
+fn preview(area: Rect, s: &Snapshot, row: &Entry<'_>) -> Page {
+    match row {
+        Entry::Group(group) => group_page(area, group),
+        Entry::Top(Row::Container {
+            id, label, agents, ..
+        }) => {
+            let mut page = Page::spaced(area);
+            page.row([1], |[width]| {
+                let mut lines = field_wrapped("Container:", label.clone(), width);
+                if let Some(container) = observed_container(s, id)
+                    && let Some(project) = &container.compose_project
+                {
+                    lines.extend(field_wrapped("Compose project:", project.clone(), width));
+                }
+                let kinds: BTreeSet<_> = agents.iter().map(|a| a.kind.name()).collect();
+                lines.push(field(
+                    "Live agents:",
+                    format!(
+                        "{} · {}",
+                        agents.len(),
+                        kinds.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+                lines.push(Line::styled("Enter to toggle processes", DIM));
+                [Panel::new("Container Agents", lines)]
+            });
+            page
+        }
+        _ => agent_preview(area, s, row.agent().expect("agent entry")),
+    }
+}
+
 pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     let detail = app.detail.and_then(|key| find_agent(s, key));
     let group = app.group_detail.and_then(|key| find_group(s, key));
@@ -451,10 +579,10 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
         1
     };
     let counts_height = if boxed { 2 } else { 0 };
-    let [controls, table, counts] = Layout::vertical([
+    let [counts, controls, table] = Layout::vertical([
+        Constraint::Length(counts_height),
         Constraint::Length(controls_height),
         Constraint::Fill(1),
-        Constraint::Length(counts_height),
     ])
     .areas(listing);
     let controls = if boxed {
@@ -467,6 +595,15 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
         let (count, note) = totals(s, app.agent_view);
         f.render_widget(Paragraph::new(vec![count, note]), counts);
     }
+    let table = if !open && let Some([left, right]) = master_detail(table) {
+        if let Some(row) = rows.get(selected.unwrap_or(0)) {
+            preview(right, s, row).draw(f.buffer_mut(), 0);
+        }
+        left
+    } else {
+        table
+    };
+    let table = table_area(table, rows.len());
 
     let grouping = matches!(app.agent_view, AgentView::Project | AgentView::Worktree);
     let worktrees = app.agent_view == AgentView::Worktree;
@@ -575,7 +712,11 @@ pub(super) fn detail_regions(area: Rect, open: bool) -> [Rect; 2] {
 fn group_columns(width: u16, worktrees: bool) -> [Column; 8] {
     let width = usize::from(width);
     let rss = if width >= 28 { 7 } else { 0 };
-    let context = if width >= 53 { (width / 4).min(25) } else { 0 };
+    let context = match (worktrees, width) {
+        (true, 64..) => (width / 3).min(40),
+        (_, 53..) => (width / 4).min(25),
+        _ => 0,
+    };
     let related = if worktrees && width >= 78 {
         (width / 5).min(24)
     } else {
@@ -587,7 +728,7 @@ fn group_columns(width: u16, worktrees: bool) -> [Column; 8] {
     let fixed = [count, 7, rss, trees, context, related, env];
     let name = width
         .saturating_sub(fixed.iter().filter(|&&n| n > 0).map(|n| n + 1).sum())
-        .min(27);
+        .min(32);
     [
         Column::text(if worktrees { "WORKTREE" } else { "REPOSITORY" }, name),
         Column::number("AGENTS", count),
@@ -685,15 +826,10 @@ fn agent_columns(width: u16) -> [Column; 8] {
     };
     let host = if width >= 56 { 7 } else { 0 };
     let rss = if width >= 28 { 5 } else { 0 };
-    let name = match width {
-        132.. => 26,
-        88.. => 19,
-        _ => 11,
-    };
-    let fixed = [pid, name, 6, rss, elapsed, host, parent];
-    let project = width
-        .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count())
-        .min(26);
+    let fixed = [pid, 6, rss, elapsed, host, parent];
+    let available = width.saturating_sub(fixed.iter().filter(|&&w| w > 0).map(|w| w + 1).sum());
+    let name = (available * 3 / 5).clamp(11, 28).min(available);
+    let project = available.saturating_sub(name + 1).min(32);
     [
         Column::number("PID", pid),
         Column::text("AGENT", name),
@@ -833,7 +969,8 @@ fn totals(s: &Snapshot, view: AgentView) -> (Line<'static>, Line<'static>) {
 }
 
 pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
-    let width = area.width.saturating_sub(4);
+    let mut page = Page::spaced(area);
+    let width = page.content_width();
     let mut lines = Vec::new();
     for n in &s.notices {
         let own = matches!(
@@ -857,17 +994,9 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
         field("Elapsed:", worded(&a.elapsed_secs, |n| fmt_duration(*n))),
         field("Project:", marked(a, worded(&a.project, project_name))),
     ]);
-    let id = a.container_id.as_deref();
-    let container = id.and_then(|id| {
-        agent_rows(s).into_iter().find_map(|row| match row {
-            Row::Container {
-                id: found, label, ..
-            } if found == id => Some(label),
-            _ => None,
-        })
-    });
-    if let Some(name) = container {
-        lines.push(field("Container:", name));
+    lines.push(field("State:", a.state.to_string()));
+    if let Some(id) = a.container_id.as_deref() {
+        lines.extend(field_wrapped("Container:", container_name(s, id), width));
     } else {
         lines.push(field("Environment:", a.environment.label().into()));
     }
@@ -886,7 +1015,6 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
         repository_details(&mut lines, repo, width, None);
     }
     process_details(&mut lines, a, width);
-    let mut page = Page::new(area);
     page.row([1], |_| {
         [Panel::new(
             format!("Agent Details: {}", a.kind.name()),
@@ -917,6 +1045,10 @@ fn process_details(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16) {
         ),
         width,
     ));
+    process_tree_lines(lines, a, width, a.tree.nodes.len());
+}
+
+fn process_tree_lines(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16, limit: usize) {
     let mut heading = format!("{} descendant(s)", a.tree.nodes.len());
     if a.tree.partial {
         heading.push_str(" · partial: some processes could not be read");
@@ -925,7 +1057,7 @@ fn process_details(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16) {
         heading.push_str(" · truncated at the depth or node limit");
     }
     lines.extend(field_wrapped("Process tree:", heading, width));
-    for n in &a.tree.nodes {
+    for n in a.tree.nodes.iter().take(limit) {
         lines.extend(field_wrapped(
             &format!("{}└", "  ".repeat(usize::from(n.depth.saturating_sub(1)))),
             format!(
@@ -938,6 +1070,15 @@ fn process_details(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16) {
                 worded(&n.elapsed_secs, |n| fmt_duration(*n)),
             ),
             width,
+        ));
+    }
+    if a.tree.nodes.len() > limit {
+        lines.push(Line::styled(
+            format!(
+                "+{} descendants · Enter for details",
+                a.tree.nodes.len() - limit
+            ),
+            DIM,
         ));
     }
 }
@@ -978,7 +1119,8 @@ fn repository_details(
 
 pub(super) fn group_page(area: Rect, group: &Group<'_>) -> Page {
     let is_worktree = matches!(group.key, GroupKey::Worktree(..));
-    let width = area.width.saturating_sub(4);
+    let mut page = Page::spaced(area);
+    let width = page.content_width();
     let mut lines = field_wrapped("Repository:", group.repo.root.display().to_string(), width);
     lines.push(field("Agents observed:", group.agents.len().to_string()));
     lines.push(field("CPU (1 core):", worded(&group.cpu, percent)));
@@ -1025,7 +1167,6 @@ pub(super) fn group_page(area: Rect, group: &Group<'_>) -> Page {
     } else {
         "Repository Details"
     };
-    let mut page = Page::new(area);
     page.row([1], |_| [Panel::new(title, lines)]);
     page
 }

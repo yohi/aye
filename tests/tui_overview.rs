@@ -10,6 +10,117 @@ use support::*;
 const ALERT: &str = "! WARN opencode 1234567: high CPU (+1 more)";
 
 #[test]
+fn visual_overview_reuses_all_four_columns_across_bands() {
+    let s = snapshot();
+    for (width, height, gap) in [
+        (120, 40, 1),
+        (123, 43, 1),
+        (161, 51, 2),
+        (200, 60, 2),
+        (240, 70, 2),
+    ] {
+        let buf = screen(&App::default(), &s, width, height);
+        let corners = |y, symbol| {
+            (0..width)
+                .filter(|&x| buf[(x, y)].symbol() == symbol)
+                .collect::<Vec<_>>()
+        };
+        let starts = (0..height)
+            .filter(|&y| !corners(y, "╭").is_empty())
+            .collect::<Vec<_>>();
+        let ends = (0..height)
+            .filter(|&y| !corners(y, "╰").is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 4, "{}\n{}", width, lines(&buf).join("\n"));
+        assert_eq!(ends.len(), 4, "{}\n{}", width, lines(&buf).join("\n"));
+        let left = corners(starts[0], "╭");
+        let right = corners(starts[0], "╮");
+        assert_eq!(left.len(), 4);
+        assert_eq!(right.len(), 4);
+        let available = width - 3 * gap;
+        for i in 0..4 {
+            let expected_width = available / 4 + u16::from((i as u16) < available % 4);
+            assert_eq!(right[i] + 1 - left[i], expected_width);
+            if i > 0 {
+                assert_eq!(left[i] - right[i - 1] - 1, gap);
+            }
+        }
+        assert_eq!((left[0], right[3]), (0, width - 1));
+        for (i, (begin, finish)) in [
+            ([0, 1, 2, 3].as_slice(), [0, 1, 2, 3].as_slice()),
+            (&[0, 1, 2, 3], &[0, 1, 2, 3]),
+            (&[0, 1, 3], &[0, 2, 3]),
+            (&[0, 2], &[1, 3]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let begins = begin.iter().map(|&x| left[x]).collect::<Vec<_>>();
+            let finishes = finish.iter().map(|&x| right[x]).collect::<Vec<_>>();
+            assert_eq!(corners(starts[i], "╭"), begins);
+            assert_eq!(corners(ends[i], "╰"), begins);
+            assert_eq!(corners(starts[i], "╮"), finishes);
+            assert_eq!(corners(ends[i], "╯"), finishes);
+            for (&x, &last) in begins.iter().zip(&finishes) {
+                for y in starts[i] + 1..ends[i] {
+                    assert_eq!((buf[(x, y)].symbol(), buf[(last, y)].symbol()), ("│", "│"));
+                }
+            }
+            if i > 0 {
+                assert_eq!(starts[i], ends[i - 1] + 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn visual_wide_memory_leads_with_a_bold_percentage_and_padded_history() {
+    use ratatui::style::Modifier;
+    let buf = screen(&App::default(), &snapshot(), 161, 51);
+    let rendered = lines(&buf);
+    let heading = rendered
+        .iter()
+        .position(|line| line.contains("CPU (host)"))
+        .unwrap() as u16;
+    let memory_x = (1..161)
+        .find(|&x| buf[(x, heading)].symbol() == "╭")
+        .unwrap();
+    let cpu_right = (1..memory_x)
+        .find(|&x| buf[(x, heading)].symbol() == "╮")
+        .unwrap();
+    assert!((1..cpu_right).all(|x| buf[(x, heading + 1)].symbol() == " "));
+    assert_eq!(buf[(memory_x + 2, heading + 2)].symbol(), " ");
+    let value = &buf[(memory_x + 3, heading + 2)];
+    assert_eq!(value.symbol(), "5"); // 35 GiB used of 60 GiB.
+    assert!(value.modifier.contains(Modifier::BOLD));
+    assert!(rendered[usize::from(heading + 3)].contains("35/60G"));
+    assert!(
+        !buf[(memory_x + 3, heading + 3)]
+            .modifier
+            .contains(Modifier::BOLD)
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.matches("10s avg").count() >= 2)
+    );
+}
+
+#[test]
+fn visual_top_agents_keeps_measurements_close_at_240_columns() {
+    let text = show(&App::default(), &snapshot(), 240, 70);
+    let heading = text
+        .lines()
+        .find(|line| line.contains("CPU/1C") && line.contains("PROJECT"))
+        .unwrap();
+    assert!(
+        heading.find("CPU/1C").unwrap() - heading.find("AGENT").unwrap() <= 55,
+        "{heading}"
+    );
+    assert!(text.contains("of 29 shown"), "{text}");
+}
+
+#[test]
 fn overview_dashboard_groups_panels_by_purpose() {
     let s = snapshot();
     for (width, height) in [(120, 40), (160, 50)] {

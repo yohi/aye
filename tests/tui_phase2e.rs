@@ -29,7 +29,7 @@ const SCREENS: [Screen; 8] = [
     Screen::Projects,
     Screen::Network,
 ];
-const SIZES: [(u16, u16); 3] = [(80, 24), (120, 40), (160, 50)];
+const SIZES: [(u16, u16); 5] = [(80, 24), (120, 40), (160, 50), (200, 60), (240, 70)];
 
 fn ok<T: Clone>(v: T) -> Observed<T> {
     Observed::ok(v, "test", at(0))
@@ -448,6 +448,9 @@ fn services_list_counts_sort_filter_and_detail() {
         );
         press(&mut app, &s, &[Down; 60]);
         assert_eq!(app.selected, Some(39));
+        assert_eq!(app.target, Some(Target::Service(format!("{:064}", 1))));
+        press(&mut app, &s, &[Up]);
+        assert_eq!(app.selected, Some(38));
         has(&show(&app, &s, size.0, size.1), &["svc-39"]);
         press(&mut app, &s, &[Enter]);
         has(
@@ -460,12 +463,12 @@ fn services_list_counts_sort_filter_and_detail() {
             ],
         );
         press(&mut app, &s, &[Esc]);
-        assert_eq!(app.selected, Some(39));
+        assert_eq!(app.selected, Some(38));
     }
 
     let mut app = on(Screen::Services, (120, 40));
     // the selection follows the container through a new order
-    press(&mut app, &s, &[Down, Down, Down]);
+    press(&mut app, &s, &[Down, Down]);
     assert_eq!(app.target, Some(Target::Service(format!("{:064}", 2))));
     press(&mut app, &s, &[Char('s'), Char('s')]);
     assert_eq!(app.service_sort, ServiceSort::Health);
@@ -766,4 +769,295 @@ fn an_opened_item_that_disappears_closes() {
     app.clamp(&s);
     assert_eq!((app.open.clone(), app.selected), (None, None));
     has(&show(&app, &s, 80, 24), &["No containers reported"]);
+}
+
+#[test]
+fn phase25_network_draws_each_physical_history_once_beside_active_alerts() {
+    let s = rich();
+    for size in SIZES {
+        let app = on(Screen::Network, size);
+        let text = show(&app, &s, size.0, size.1);
+        for metric in ["RX physical total", "TX physical total"] {
+            assert_eq!(text.matches(metric).count(), 1, "{text}");
+        }
+        if size.0 >= 120 {
+            assert!(
+                text.lines().any(|line| {
+                    line.contains("╭─ Interfaces ") && line.contains("╭─ Interface: eno1 ")
+                }),
+                "{text}"
+            );
+            has(&text, &["Active Alerts", "Errors / Drops: cumulative"]);
+        }
+    }
+}
+
+#[test]
+fn phase25_services_put_running_first_and_keep_stopped_filterable() {
+    let mut s = rich();
+    s.containers = ok(vec![
+        container(0, "exited", Health::Unknown),
+        container(1, "created", Health::Unknown),
+        container(2, "running", Health::Healthy),
+    ]);
+    let mut app = on(Screen::Services, (160, 50));
+    let text = show(&app, &s, 160, 50);
+    has(
+        &text,
+        &["1 running", "2 stopped", "Filter: All", "running first"],
+    );
+    assert!(
+        text.lines().any(|line| {
+            line.contains("╭─ Containers ") && line.contains("╭─ Container: svc-02 ")
+        }),
+        "{text}"
+    );
+    // The left table ends near its three rows, even at 50 lines.
+    assert!(
+        text.lines().take(12).any(|line| line.starts_with('╰')),
+        "{text}"
+    );
+    press(&mut app, &s, &[Down]);
+    assert_eq!(app.target, Some(Target::Service(format!("{:064}", 2))));
+    press(&mut app, &s, &[Char('/')]);
+    for c in "stopped".chars() {
+        press(&mut app, &s, &[Char(c)]);
+    }
+    press(&mut app, &s, &[Enter]);
+    let text = show(&app, &s, 160, 50);
+    has(&text, &["Filter: /stopped", "svc-00", "svc-01"]);
+    assert!(!text.contains("svc-02"), "{text}");
+}
+
+#[test]
+fn phase25_projects_keep_selected_repository_context_on_resize() {
+    let s = rich();
+    let mut app = on(Screen::Projects, (80, 24));
+    press(&mut app, &s, &[Down, Down]);
+    let target = app.target.clone();
+    let short = show(&app, &s, 80, 24);
+    has(
+        &short,
+        &["2 repositories", "2 worktrees", "30 live", "18 unknown"],
+    );
+    app.terminal_width = 160;
+    app.terminal_height = 50;
+    app.clamp(&s);
+    assert_eq!(app.target, target);
+    let wide = show(&app, &s, 160, 50);
+    assert!(
+        wide.lines().any(|line| {
+            line.contains("╭─ Repositories ") && line.contains("╭─ Worktrees ")
+        }),
+        "{wide}"
+    );
+    has(
+        &wide,
+        &["feature/a-very-long-branch", "╭─ Agents ", "claude", "2000"],
+    );
+    press(&mut app, &s, &[Down]);
+    let unknown = show(&app, &s, 160, 50);
+    has(&unknown, &["Unknown agents", "not attributed"]);
+    assert!(!unknown.contains("feature/a-very-long-branch"));
+    app.terminal_width = 80;
+    app.terminal_height = 24;
+    press(&mut app, &s, &[Enter]);
+    has(
+        &scrolled(&mut app, &s, (80, 24)),
+        &["not attributed", "opencode #3026"],
+    );
+}
+
+#[test]
+fn phase25_agents_show_selected_detail_and_process_tree_without_opening_it() {
+    let s = rich();
+    for size in SIZES.into_iter().filter(|size| size.0 >= 120) {
+        let mut app = on(Screen::Agents, size);
+        press(&mut app, &s, &[Down]);
+        let text = show(&app, &s, size.0, size.1);
+        has(
+            &text,
+            &[
+                "30 live, 18 zombies",
+                "Head: Detached HEAD",
+                "Process Tree",
+                "child-1",
+            ],
+        );
+        assert!(
+            text.lines().any(|line| {
+                line.contains("╭─ Agent Processes ") && line.contains("╭─ Agent Details: opencode ")
+            }),
+            "{text}"
+        );
+        assert!(app.detail.is_none());
+    }
+}
+
+#[test]
+fn phase25_agent_container_preview_requires_an_exact_observed_id() {
+    let mut s = rich();
+    let id = format!("{:064}", 12);
+    let agent = &mut s.agents.value.as_mut().unwrap().agents[0];
+    agent.environment = Environment::Docker;
+    agent.container_id = Some(id.clone());
+    let mut other = container(12, "running", Health::Healthy);
+    other.id = format!("{id}0");
+    other.name = "prefix-only".into();
+    let mut exact = container(12, "running", Health::Healthy);
+    exact.name = "long-agent-container-name".into();
+    s.containers = ok(vec![other, exact]);
+    let mut app = on(Screen::Agents, (160, 50));
+    app.agent_view = AgentView::Container;
+    press(&mut app, &s, &[Char('/')]);
+    for c in "long-agent-container".chars() {
+        press(&mut app, &s, &[Char(c)]);
+    }
+    press(&mut app, &s, &[Enter, Down]);
+    let text = show(&app, &s, 160, 50);
+    has(
+        &text,
+        &["long-agent-container-name", "Compose project: proj-0"],
+    );
+    assert!(!text.contains("prefix-only"), "{text}");
+    s.containers.value.as_mut().unwrap().pop();
+    let text = show(&app, &s, 160, 50);
+    has(&text, &["No matching agents"]);
+}
+
+#[test]
+fn phase25_overview_groups_resource_and_workload_status() {
+    let s = rich();
+    let text = show(&on(Screen::Overview, (160, 50)), &s, 160, 50);
+    has(
+        &text,
+        &[
+            "Disk I/O",
+            "Network I/O",
+            "Thermal / Power",
+            "Filesystems / Inodes",
+            "Projects / Services",
+            "1 stopped",
+            "18 zombies",
+            "Host ",
+            "Docker ",
+            "Ollama",
+            "activity Unknown",
+            "Warnings 3 crit, 1 warn",
+        ],
+    );
+    assert!(
+        text.lines().any(|line| {
+            line.contains("╭─ Disk I/O ") && line.contains("╭─ Filesystems / Inodes ")
+        }),
+        "{text}"
+    );
+}
+
+#[test]
+fn phase25_system_pairs_related_sections_at_standard_width() {
+    let s = rich();
+    let text = scrolled(&mut on(Screen::System, (120, 40)), &s, (120, 40));
+    for pair in [
+        ["╭─ Storage ", "╭─ Storage Devices "],
+        ["╭─ Network Interfaces ", "╭─ CPU Frequency "],
+        ["╭─ Sensors ", "╭─ Power Domains "],
+    ] {
+        assert!(
+            text.lines()
+                .any(|line| pair.iter().all(|title| line.contains(title))),
+            "{pair:?}"
+        );
+    }
+}
+
+#[test]
+fn phase25_interface_full_name_is_reachable_in_compact_detail() {
+    let mut s = rich();
+    s.network.value.as_mut().unwrap().interfaces[1].name =
+        format!("{}detail-suffix", "長い名前".repeat(24));
+    let mut app = on(Screen::Network, (80, 24));
+    press(&mut app, &s, &[Down, Enter]);
+    has(&scrolled(&mut app, &s, (80, 24)), &["detail-suffix"]);
+}
+
+#[test]
+fn phase25_narrow_footer_keeps_quit_and_warning_on_separate_lines() {
+    let s = rich();
+    let text = show(&on(Screen::Services, (44, 12)), &s, 44, 12);
+    let mut rows = text.lines().rev();
+    assert!(rows.next().unwrap().starts_with("! CRIT"), "{text}");
+    assert!(rows.next().unwrap().contains("q Quit"), "{text}");
+}
+
+#[test]
+fn phase25_llms_wrap_a_long_model_name_when_the_detail_panel_has_room() {
+    let mut s = rich();
+    s.ollama.value.as_mut().unwrap()[0].name = format!(
+        "{}middle-of-model{}",
+        "model-prefix-".repeat(9),
+        "model-suffix-".repeat(9)
+    );
+    let text = show(&on(Screen::Llms, (120, 40)), &s, 120, 40);
+    has(&text, &["middle-of-model", "Activity: Unknown"]);
+}
+
+#[test]
+fn visual_top_agents_uses_the_same_exact_docker_name_as_the_agent_screen() {
+    let mut s = rich();
+    let id = format!("{:064}", 12);
+    let a = &mut s.agents.value.as_mut().unwrap().agents[0];
+    a.environment = Environment::Docker;
+    a.container_id = Some(id.clone());
+    let mut prefix_only = container(12, "running", Health::Healthy);
+    prefix_only.id = format!("{id}0");
+    prefix_only.name = "prefix-only".into();
+    let mut exact = container(12, "running", Health::Healthy);
+    exact.name = "build-agent".into();
+    s.containers = ok(vec![prefix_only, exact]);
+
+    for screen in [Screen::Overview, Screen::Agents] {
+        has(&show(&on(screen, (160, 50)), &s, 160, 50), &["build-agent"]);
+    }
+    s.containers.value.as_mut().unwrap().pop();
+    let text = show(&on(Screen::Overview, (160, 50)), &s, 160, 50);
+    assert!(
+        text.contains("000000000000") && !text.contains("prefix-only"),
+        "{text}"
+    );
+}
+
+#[test]
+fn visual_wide_services_leaves_two_cells_between_list_and_detail() {
+    let s = rich();
+    let buf = screen(&on(Screen::Services, (240, 70)), &s, 240, 70);
+    let rows = lines(&buf);
+    let y = rows
+        .iter()
+        .position(|row| row.contains("╭─ Containers ") && row.contains("╭─ Container:"))
+        .unwrap() as u16;
+    let end = (0..240).find(|&x| buf[(x, y)].symbol() == "╮").unwrap();
+    let start = (end + 1..240)
+        .find(|&x| buf[(x, y)].symbol() == "╭")
+        .unwrap();
+    assert_eq!(start - end - 1, 2);
+    assert_eq!(buf[(start + 2, y + 1)].symbol(), " ");
+    assert_eq!(buf[(start + 3, y + 1)].symbol(), "N");
+}
+
+#[test]
+fn visual_standard_thermal_values_keep_the_full_unavailable_status() {
+    let mut s = rich();
+    s.thermal = Observed::unavailable("sysfs", reason::PERMISSION);
+    s.power = Observed::unavailable("sysfs", reason::PERMISSION);
+    let text = show(&on(Screen::Overview, (120, 40)), &s, 120, 40);
+    let mut card = text
+        .lines()
+        .skip_while(|line| !line.contains("╭─ Thermal / Power "));
+    assert!(card.next().is_some(), "{text}");
+    for entry in ["Unavailable", "Unavailable"] {
+        let row = card.next().unwrap();
+        let contents = row.split('│').nth(5).unwrap();
+        assert!(contents.trim_end().ends_with(entry), "{row}");
+    }
 }

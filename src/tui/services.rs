@@ -2,7 +2,6 @@
 
 use super::{
     app::{App, Target},
-    item_page,
     widgets::{
         Column, DIM, ERROR, Page, Panel, WARN, field, field_wrapped, list_regions, missing, rest,
         select_table, status_style, table_row,
@@ -10,10 +9,9 @@ use super::{
 };
 use crate::{
     collect::docker::{Container, Health},
-    history::History,
     model::Status,
     store::Snapshot,
-    view::{clean, fit_head},
+    view::clean,
 };
 use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
 
@@ -63,6 +61,10 @@ fn project(c: &Container) -> &str {
     c.compose_project.as_deref().unwrap_or("-")
 }
 
+pub(super) fn stopped(c: &Container) -> bool {
+    matches!(c.state.as_str(), "exited" | "created" | "dead")
+}
+
 fn listed<'a>(s: &'a Snapshot, app: &App) -> Vec<&'a Container> {
     let needle = app.service_filter.to_lowercase();
     let mut list: Vec<_> = s
@@ -71,6 +73,12 @@ fn listed<'a>(s: &'a Snapshot, app: &App) -> Vec<&'a Container> {
         .iter()
         .flatten()
         .filter(|c| {
+            if needle.is_empty() {
+                return true;
+            }
+            if needle == "stopped" {
+                return stopped(c);
+            }
             let text = format!(
                 "{} {} {} {}",
                 c.name,
@@ -90,7 +98,7 @@ fn listed<'a>(s: &'a Snapshot, app: &App) -> Vec<&'a Container> {
     };
     list.sort_by(|a, b| {
         match app.service_sort {
-            ServiceSort::Name => std::cmp::Ordering::Equal,
+            ServiceSort::Name => (a.state != "running").cmp(&(b.state != "running")),
             ServiceSort::State => a.state.cmp(&b.state),
             ServiceSort::Health => health(a).cmp(&health(b)),
             ServiceSort::Project => a.compose_project.cmp(&b.compose_project),
@@ -113,7 +121,8 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, target: &Target) -> Option<P
         return None;
     };
     let c = s.containers.value.iter().flatten().find(|c| c.id == *id)?;
-    let width = area.width.saturating_sub(4);
+    let mut page = Page::spaced(area);
+    let width = page.content_width();
     let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "Not set".into());
     let mut lines = field_wrapped("Name:", c.name.clone(), width);
     lines.push(field("Health:", health_word(c.health).into()));
@@ -139,23 +148,45 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, target: &Target) -> Option<P
     if s.containers.status == Status::Stale {
         lines.push(Line::styled("Last observation · Stale", WARN));
     }
-    let mut page = Page::new(area);
     page.row([1], |_| {
         [Panel::new(format!("Container: {}", clean(&c.name)), lines)]
     });
     Some(page)
 }
 
-fn counts(s: &Snapshot) -> String {
-    let Some(list) = &s.containers.value else {
-        return format!("Docker {}", missing(&s.containers));
-    };
+pub(super) struct ContainerCounts {
+    pub running: usize,
+    pub stopped: usize,
+    pub unhealthy: usize,
+    pub other: usize,
+}
+
+pub(super) fn container_counts(s: &Snapshot) -> Option<ContainerCounts> {
+    let list = s.containers.value.as_ref()?;
     let count = |f: fn(&Container) -> bool| list.iter().filter(|c| f(c)).count();
     let running = count(|c| c.state == "running");
-    let stopped = count(|c| matches!(c.state.as_str(), "exited" | "created" | "dead"));
+    let stopped = count(stopped);
     let unhealthy = count(|c| c.health == Health::Unhealthy);
-    let mut text = format!("{running} running · {stopped} stopped · {unhealthy} unhealthy");
     let other = list.len() - running - stopped;
+    Some(ContainerCounts {
+        running,
+        stopped,
+        unhealthy,
+        other,
+    })
+}
+
+fn counts(s: &Snapshot) -> String {
+    let Some(ContainerCounts {
+        running,
+        stopped,
+        unhealthy,
+        other,
+    }) = container_counts(s)
+    else {
+        return format!("Containers {}", missing(&s.containers));
+    };
+    let mut text = format!("{running} running · {stopped} stopped · {unhealthy} unhealthy");
     if other > 0 {
         text.push_str(&format!(" · {other} other"));
     }
@@ -168,8 +199,10 @@ fn counts(s: &Snapshot) -> String {
     text
 }
 
-pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &App, boot_ms: u64) {
-    let [header, table, preview] = list_regions(area, 2.min(area.height.saturating_sub(2)));
+pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
+    let list = listed(s, app);
+    let [header, table, preview] =
+        list_regions(area, 2.min(area.height.saturating_sub(2)), list.len());
     let filter = match (app.filtering, app.service_filter.is_empty()) {
         (true, _) => format!("/{}_", clean(&app.service_filter)),
         (false, true) => "All".into(),
@@ -179,15 +212,19 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
         Line::styled(counts(s), status_style(s.containers.status)),
         Line::styled(
             format!(
-                "Sort: {}  Filter: {filter}  ·  systemd: not collected",
-                app.service_sort.label()
+                "Sort: {}{}  Filter: {filter}  ·  systemd: not collected",
+                app.service_sort.label(),
+                if app.service_sort == ServiceSort::Name {
+                    " (running first)"
+                } else {
+                    ""
+                },
             ),
             DIM,
         ),
     ];
     f.render_widget(Paragraph::new(lines), header);
 
-    let list = listed(s, app);
     if list.is_empty() {
         let message = match &s.containers.value {
             None => format!("Containers {}", missing(&s.containers)),
@@ -201,13 +238,17 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
     let width = table.width.saturating_sub(4);
     let state = if width >= 34 { 10 } else { 7 };
     let health = if width >= 28 { 9 } else { 0 };
-    let project_width = if width >= 90 { 18 } else { 0 };
-    let image = if width >= 60 {
-        (usize::from(width) / 3).min(36)
+    let project_width = if width >= 75 {
+        usize::from(width / 6).min(18)
     } else {
         0
     };
-    let name = rest(width, &[image, state, health, project_width]).min(40);
+    let image = if width >= 52 {
+        usize::from(width / 3).min(34)
+    } else {
+        0
+    };
+    let name = rest(width, &[image, state, health, project_width]).min(30);
     let columns = [
         Column::text("NAME", name),
         Column::text("IMAGE", image),
@@ -233,7 +274,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
             table_row(
                 &columns,
                 [
-                    (fit_head(&c.name, name).as_str(), Style::default()),
+                    (c.name.as_str(), Style::default()),
                     (&c.image, DIM),
                     (state_word(c), Style::default()),
                     (health_word(c.health), style),
@@ -243,7 +284,9 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
         },
     );
     let target = Target::Service(list[selected.unwrap_or(0)].id.clone());
-    if let Some(page) = item_page(preview, s, h, boot_ms, app.screen, &target) {
+    if !preview.is_empty()
+        && let Some(page) = detail_page(preview, s, &target)
+    {
         page.draw(f.buffer_mut(), 0);
     }
 }

@@ -3,24 +3,21 @@
 use super::{
     agents::{self, Entry, Group, GroupKey},
     app::{App, Target},
-    item_page,
     widgets::{
-        Column, DIM, Page, Panel, field, field_wrapped, list_regions, missing, rest, select_table,
-        severity_style, status_style, table_row, worded,
+        Column, DIM, Page, Panel, field, field_wrapped, list_regions, master_detail, missing, rest,
+        select_table, severity_style, status_style, table_header, table_row, worded,
     },
 };
 use crate::{
     collect::{agents::Agent, repository::DirectoryId},
-    history::History,
-    model::Observed,
+    model::{Observed, Status},
     store::Snapshot,
     view::{
-        agent_warnings, clean, fit_head, fmt_bytes, fmt_duration, no_agents_message, percent,
-        short, total,
+        agent_warnings, clean, fmt_bytes, fmt_duration, no_agents_message, percent, short, total,
     },
 };
 use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::BTreeMap};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProjectSort {
@@ -173,7 +170,8 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, target: &Target) -> Option<P
     let found = listed(s, ProjectSort::Name)
         .into_iter()
         .find(|p| p.id == *id)?;
-    let width = area.width.saturating_sub(4);
+    let mut page = Page::spaced(area);
+    let width = page.content_width();
     let mut lines = Vec::new();
     if let Some(group) = &found.group {
         let worktrees = group.worktrees();
@@ -202,6 +200,17 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, target: &Target) -> Option<P
     }
     for agent in &found.agents {
         agent_lines(&mut lines, s, agent, width);
+        if found.group.is_none() {
+            lines.extend(field_wrapped(
+                "  Repository:",
+                format!(
+                    "{} · {}",
+                    agent.environment.label(),
+                    missing(&agent.repository)
+                ),
+                width,
+            ));
+        }
     }
     lines.push(field("Agents observed:", found.agents.len().to_string()));
     lines.push(field("CPU (1 core):", worded(&found.cpu, percent)));
@@ -214,30 +223,139 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, target: &Target) -> Option<P
             width,
         ));
     }
-    let mut page = Page::new(area);
     page.row([1], |_| {
         [Panel::new(format!("Project: {}", found.name), lines)]
     });
     Some(page)
 }
 
-pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &App, boot_ms: u64) {
-    let [header, table, preview] = list_regions(area, 2.min(area.height.saturating_sub(2)));
+fn worktrees_panel(group: &Group<'_>, width: u16, limit: usize) -> Panel {
+    let mut members = BTreeMap::new();
+    for tree in group
+        .agents
+        .iter()
+        .filter_map(|agent| agents::verified(agent)?.worktree.as_ref())
+    {
+        *members.entry(tree.id).or_insert(0usize) += 1;
+    }
+    let mut lines = field_wrapped("Repository:", group.repo.root.display().to_string(), width);
+    if members.is_empty() {
+        lines.push(field("Worktree:", "Bare repository".into()));
+    } else {
+        let cells = [
+            Column::text("BRANCH", rest(width, &[6]).min(32)),
+            Column::number("AGENTS", 6),
+        ];
+        lines.push(table_header(&cells));
+        for (&id, count) in members.iter().take(limit) {
+            lines.push(table_row(
+                &cells,
+                [
+                    (group.worktree_head(id), Style::default()),
+                    (&count.to_string(), DIM),
+                ],
+            ));
+        }
+        if members.len() > limit {
+            lines.push(Line::styled(
+                format!("+{} worktrees · Enter for details", members.len() - limit),
+                DIM,
+            ));
+        }
+    }
+    Panel::new("Worktrees", lines)
+}
+
+fn agents_panel(project: &Project<'_>, width: u16, limit: usize) -> Panel {
+    let columns = [
+        Column::text("AGENT", rest(width, &[7, 8, 7]).min(22)),
+        Column::number("PID", 7),
+        Column::number("CPU/1C", 8),
+        Column::number("RSS", 7),
+    ];
+    let mut lines = vec![table_header(&columns)];
+    for a in project.agents.iter().take(limit) {
+        lines.push(table_row(
+            &columns,
+            [
+                (a.kind.name(), Style::default()),
+                (&a.pid.to_string(), DIM),
+                (
+                    &short(&a.cpu_percent, percent),
+                    status_style(a.cpu_percent.status),
+                ),
+                (
+                    &short(&a.rss_bytes, |n| fmt_bytes(*n)),
+                    status_style(a.rss_bytes.status),
+                ),
+            ],
+        ));
+    }
+    if project.agents.len() > limit {
+        lines.push(Line::styled(
+            format!(
+                "+{} agents · Enter for details",
+                project.agents.len() - limit
+            ),
+            DIM,
+        ));
+    }
+    Panel::new("Agents", lines)
+}
+
+fn preview_page(area: Rect, project: &Project<'_>) -> Page {
+    let mut page = Page::spaced(area);
+    if let Some(group) = &project.group {
+        page.row([1], |[width]| {
+            [worktrees_panel(
+                group,
+                width,
+                usize::from(area.height / 4).clamp(1, 8),
+            )]
+        });
+    } else {
+        page.row([1], |[width]| {
+            [Panel::new(
+                "Unknown agents",
+                field_wrapped("Repository:", "not attributed to any project".into(), width),
+            )]
+        });
+    }
+    let limit = usize::from(area.height)
+        .saturating_sub(page.height() + 4)
+        .max(1);
+    page.row([1], |[width]| [agents_panel(project, width, limit)]);
+    page
+}
+
+pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     let list = listed(s, app.project_sort);
+    let header_rows = 3.min(area.height.saturating_sub(2));
+    let [header, table, preview] = list_regions(area, header_rows, list.len());
     let summary = match &s.agents.value {
-        Some(agents) => {
+        Some(agents) if s.agents.status == Status::Ok => {
             let repos = list.iter().filter(|p| p.group.is_some()).count();
+            let trees: usize = list
+                .iter()
+                .filter_map(|p| p.group.as_ref())
+                .map(|g| g.worktrees().len())
+                .sum();
+            let unknown = list
+                .iter()
+                .filter(|p| p.group.is_none())
+                .map(|p| p.agents.len())
+                .sum::<usize>();
             let partial = if agents.is_complete() {
                 ""
             } else {
                 " · partial scan"
             };
             format!(
-                "{repos} repositories with observed agents{partial}  ·  Sort: {}",
-                app.project_sort.label()
+                "{repos} repositories · {trees} worktrees · {} live · {unknown} unknown{partial}",
+                agents.agents.len(),
             )
         }
-        None => format!("Agents {}", missing(&s.agents)),
+        _ => format!("Agents {}", missing(&s.agents)),
     };
     let lines = vec![
         Line::styled(summary, status_style(s.agents.status)),
@@ -245,6 +363,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
             "Only worktrees with observed agents · RSS~ may count shared memory twice",
             DIM,
         ),
+        Line::styled(format!("Sort: {}", app.project_sort.label()), DIM),
     ];
     f.render_widget(Paragraph::new(lines), header);
     if list.is_empty() {
@@ -259,10 +378,10 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
         return;
     }
     let width = table.width.saturating_sub(4);
-    let trees = if width >= 56 { 9 } else { 0 };
-    let cpu = if width >= 32 { 6 } else { 0 };
-    let rss = if width >= 40 { 6 } else { 0 };
-    let name = rest(width, &[trees, 6, cpu, rss, 5]).min(40);
+    let trees = if width >= 50 { 9 } else { 0 };
+    let cpu = if width >= 32 { 7 } else { 0 };
+    let rss = if width >= 40 { 7 } else { 0 };
+    let name = rest(width, &[trees, 6, cpu, rss, 5]).min(34);
     let columns = [
         Column::text("REPOSITORY", name),
         Column::number("ACTIVE WT", trees),
@@ -290,7 +409,14 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
             table_row(
                 &columns,
                 [
-                    (fit_head(&p.name, name).as_str(), Style::default()),
+                    (
+                        p.name.as_str(),
+                        if p.group.is_none() {
+                            DIM
+                        } else {
+                            Style::default()
+                        },
+                    ),
                     (
                         &p.group
                             .as_ref()
@@ -311,8 +437,17 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
             )
         },
     );
-    let target = Target::Project(list[selected.unwrap_or(0)].id);
-    if let Some(page) = item_page(preview, s, h, boot_ms, app.screen, &target) {
-        page.draw(f.buffer_mut(), 0);
+    if !preview.is_empty() {
+        let project = &list[selected.unwrap_or(0)];
+        if master_detail(Rect {
+            height: area.height - header.height,
+            ..area
+        })
+        .is_some()
+        {
+            preview_page(preview, project).draw(f.buffer_mut(), 0);
+        } else if let Some(page) = detail_page(preview, s, &Target::Project(project.id)) {
+            page.draw(f.buffer_mut(), 0);
+        }
     }
 }

@@ -1,6 +1,6 @@
 use super::widgets::{
-    ACCENT, Column, DIM, STANDARD, WIDE, columns, field, list_row, missing, panel, status_style,
-    table_header, table_row, worded,
+    ACCENT, Column, DIM, STANDARD, WIDE, columns, detail_padding, detail_panel, field,
+    field_wrapped, list_row, missing, panel, status_style, table_header, table_row, worded,
 };
 use crate::{
     collect::ollama::LoadedModel,
@@ -15,6 +15,7 @@ use ratatui::{
     text::Line,
     widgets::{Paragraph, Wrap},
 };
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, selected: Option<usize>) {
     let models = s.ollama.value.as_deref().unwrap_or_default();
@@ -28,6 +29,12 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, selected: Option<usi
     if area.width >= STANDARD {
         let [left, right] = columns(area, if area.width >= WIDE { [7, 3] } else { [2, 1] });
         let detail_height = if model.is_some() { 8 } else { 3 };
+        let name = detail_name(
+            model,
+            left.width,
+            left.height.saturating_sub(detail_height + 5),
+        );
+        let detail_height = detail_height + name.len() as u16;
         let list_height = fit_list(models.len(), area.height.saturating_sub(detail_height))
             .max(5)
             .min(area.height);
@@ -39,13 +46,20 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, selected: Option<usi
         let [runtime, cloud] =
             Layout::vertical([Constraint::Length(5), Constraint::Length(3)]).areas(right);
         draw_table(f, list, s, models, index);
-        draw_detail(f, detail, model, s.ollama.status);
+        draw_detail(f, detail, model, s.ollama.status, name);
         draw_runtime(f, runtime, model);
         draw_cloud(f, cloud, s);
     } else {
         let paired = area.width >= 64;
         let support_height = if paired { 5 } else { 8 };
         let detail_height = if model.is_some() { 8 } else { 3 };
+        let name = detail_name(
+            model,
+            area.width,
+            area.height
+                .saturating_sub(detail_height + support_height + 4),
+        );
+        let detail_height = detail_height + name.len() as u16;
         let list_height = fit_list(
             models.len(),
             area.height.saturating_sub(detail_height + support_height),
@@ -62,7 +76,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, selected: Option<usi
             Layout::vertical([Constraint::Length(5), Constraint::Length(3)]).areas(support)
         };
         draw_table(f, list, s, models, index);
-        draw_detail(f, detail, model, s.ollama.status);
+        draw_detail(f, detail, model, s.ollama.status, name);
         draw_runtime(f, runtime, model);
         draw_cloud(f, cloud, s);
     }
@@ -154,12 +168,34 @@ fn draw_table(f: &mut Frame, area: Rect, s: &Snapshot, models: &[LoadedModel], s
     }
 }
 
-fn draw_detail(f: &mut Frame, area: Rect, model: Option<&LoadedModel>, status: Status) {
-    let title = model.map_or_else(
+fn detail_name(model: Option<&LoadedModel>, width: u16, room: u16) -> Vec<Line<'static>> {
+    let Some(model) = model.filter(|_| room > 0) else {
+        return Vec::new();
+    };
+    if "Model Details: ".len() + model.name.width() <= usize::from(width.saturating_sub(4)) {
+        return Vec::new();
+    }
+    let width = width.saturating_sub(2 + 2 * detail_padding(width));
+    let lines = field_wrapped("Model:", model.name.clone(), width);
+    if lines.len() <= usize::from(room) {
+        lines
+    } else {
+        Vec::new()
+    }
+}
+
+fn draw_detail(
+    f: &mut Frame,
+    area: Rect,
+    model: Option<&LoadedModel>,
+    status: Status,
+    mut name: Vec<Line<'static>>,
+) {
+    let title = model.filter(|_| name.is_empty()).map_or_else(
         || "Model Details".into(),
         |m| format!("Model Details: {}", clean(&m.name)),
     );
-    let inner = panel(f.buffer_mut(), area, &title);
+    let inner = detail_panel(f.buffer_mut(), area, &title);
     let lines = match model {
         Some(m) => vec![
             field("Status:", loaded(status).into()),
@@ -180,11 +216,12 @@ fn draw_detail(f: &mut Frame, area: Rect, model: Option<&LoadedModel>, status: S
         ],
         None => vec![Line::styled("No model selected", DIM)],
     };
-    f.render_widget(Paragraph::new(lines), inner);
+    name.extend(lines);
+    f.render_widget(Paragraph::new(name), inner);
 }
 
 fn draw_runtime(f: &mut Frame, area: Rect, model: Option<&LoadedModel>) {
-    let inner = panel(f.buffer_mut(), area, "Runtime / Placement");
+    let inner = detail_panel(f.buffer_mut(), area, "Runtime / Placement");
     let mut lines = vec![field("Runtime:", "Ollama · Local".into())];
     if let Some(m) = model {
         lines.push(field("Placement:", worded(&m.placement, placement_name)));
