@@ -347,6 +347,18 @@ fn fail<T: Clone>(target: &mut Observed<T>) {
     target.update(Err(Failure::Definite(reason::INTERNAL)), Stamp::default());
 }
 
+fn update_resource_cpu(
+    snapshot: &mut Snapshot,
+    cores: Result<Vec<LogicalCpu>, Failure>,
+    topology: Option<Result<CpuTopology, Failure>>,
+    now: Stamp,
+) {
+    snapshot.logical_cpus.update(cores, now);
+    if let Some(result) = topology {
+        snapshot.topology.update(result, now);
+    }
+}
+
 #[derive(Default)]
 struct ResourceContext {
     cpu: CpuSampler,
@@ -379,7 +391,9 @@ impl Collector<ResourceContext> {
                         });
                     refresh.then(|| {
                         let result = mounts.and_then(|mounts| read_topology(roots, mounts, &ids));
-                        context.topology_sample = Some((ids, now));
+                        if result.is_ok() {
+                            context.topology_sample = Some((ids, now));
+                        }
                         result
                     })
                 }
@@ -407,10 +421,7 @@ impl Collector<ResourceContext> {
                     Ok(None) => s.cpu_percent = Observed::pending(s.cpu_percent.source),
                     Err(e) => s.cpu_percent.update(Err(e), now),
                 }
-                s.logical_cpus = Observed::from_result(cores, "proc/stat", now);
-                if let Some(result) = topology {
-                    s.topology = Observed::from_result(result, "sysfs", now);
-                }
+                update_resource_cpu(s, cores, topology, now);
                 if let Some(result) = arch {
                     s.architecture.update(result, now);
                 }
@@ -510,4 +521,125 @@ pub fn run_guarded(f: impl FnOnce(), on_panic: impl FnOnce()) -> bool {
         on_panic();
     }
     finished
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collect::resources::{CpuUsage, LogicalCpu};
+    use std::{fs, sync::Mutex};
+
+    struct TestClock(Mutex<Stamp>);
+
+    impl Clock for TestClock {
+        fn now(&self) -> Stamp {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn resource_collection_retries_topology_after_a_failed_sample() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path().join("proc");
+        let sys = temp.path().join("sys");
+        let etc = temp.path().join("etc");
+        fs::create_dir_all(proc.join("self")).unwrap();
+        fs::create_dir_all(&sys).unwrap();
+        fs::create_dir_all(&etc).unwrap();
+        fs::write(
+            proc.join("self/mountinfo"),
+            format!(
+                "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:2 / {} rw - sysfs sysfs rw\n",
+                sys.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proc.join("stat"),
+            "cpu 1 0 0 1 0 0 0 0\ncpu0 1 0 0 1 0 0 0 0\n",
+        )
+        .unwrap();
+        let now = Stamp {
+            boot_ms: 100,
+            unix_ms: 1_000,
+        };
+        let clock = Arc::new(TestClock(Mutex::new(now)));
+        let config = Config {
+            roots: Roots {
+                proc,
+                sys: sys.clone(),
+                etc,
+                home: None,
+            },
+            docker: DockerSource {
+                docker_host: None,
+                runtime_dir: None,
+            },
+            ollama: Endpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+            fast: Duration::from_millis(10),
+            slow: Duration::from_secs(60),
+            http_timeout: Duration::from_millis(10),
+            clock,
+        };
+        let mut context = ResourceContext::default();
+        let mut state = State {
+            snapshot: Snapshot::empty(now),
+            history: History::default(),
+            cycles: BTreeMap::new(),
+        };
+
+        (Collector::RESOURCES.collect)(&mut context, &config)(&mut state);
+        assert_eq!(state.snapshot.topology.status, Status::Unavailable);
+
+        let topology = sys.join("devices/system/cpu/cpu0/topology");
+        fs::create_dir_all(&topology).unwrap();
+        fs::write(topology.join("core_cpus_list"), "0\n").unwrap();
+        fs::write(topology.join("physical_package_id"), "0\n").unwrap();
+
+        (Collector::RESOURCES.collect)(&mut context, &config)(&mut state);
+        assert_eq!(state.snapshot.topology.status, Status::Ok);
+    }
+
+    #[test]
+    fn transient_logical_cpu_failure_keeps_the_previous_observation() {
+        let now = Stamp {
+            boot_ms: 100,
+            unix_ms: 1_000,
+        };
+        let previous_at = Stamp {
+            boot_ms: 90,
+            unix_ms: 990,
+        };
+        let core = LogicalCpu {
+            id: 0,
+            usage: Observed::ok(
+                CpuUsage {
+                    busy: 1.0,
+                    user: 1.0,
+                    system: 0.0,
+                    idle: 99.0,
+                    iowait: 0.0,
+                },
+                "proc/stat",
+                previous_at,
+            ),
+        };
+        let mut snapshot = Snapshot::empty(previous_at);
+        snapshot.logical_cpus = Observed::ok(vec![core], "proc/stat", previous_at);
+
+        update_resource_cpu(
+            &mut snapshot,
+            Err(Failure::Transient(reason::TIMEOUT)),
+            None,
+            now,
+        );
+
+        assert_eq!(snapshot.logical_cpus.status, Status::Ok);
+        assert_eq!(
+            snapshot.logical_cpus.observed_boot_ms,
+            Some(previous_at.boot_ms)
+        );
+        assert_eq!(snapshot.logical_cpus.reason, Some(reason::TIMEOUT));
+        assert_eq!(snapshot.logical_cpus.value.as_ref().unwrap()[0].id, 0);
+    }
 }
