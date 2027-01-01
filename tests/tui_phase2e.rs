@@ -3,7 +3,10 @@ use aye::{
     collect::{
         agents::*,
         docker::{Container, Health},
-        observe::net::{NetInterface, NetKind, NetRates, NetReport},
+        observe::{
+            net::{NetInterface, NetKind, NetRates, NetReport},
+            sensors::{TempRole, TempSensor, Thermal},
+        },
         repository::{DirectoryId, Head, Repository, Worktree, WorktreeId},
         storage::{DiskUsage, InodeUsage, MountStat},
     },
@@ -149,6 +152,7 @@ fn repository(inode: u64, branch: Option<&str>) -> Repository {
 /// a process tree and notices
 fn rich() -> Snapshot {
     let mut s = snapshot();
+    s.thermal = ok(Thermal::default());
     let mut containers = vec![
         container(0, "running", Health::Healthy),
         container(1, "exited", Health::Unknown),
@@ -337,7 +341,10 @@ fn only_active_warnings_are_pinned_or_counted() {
     );
     has(
         &text,
-        &["Warnings 0 crit, 0 warn", "No alerts from available data"],
+        &[
+            "Warnings 0+? crit, 0+? warn",
+            "No alerts from available data",
+        ],
     );
     let mut app = on(Screen::Network, (120, 40));
     press(&mut app, &s, &[Char('v')]);
@@ -345,6 +352,80 @@ fn only_active_warnings_are_pinned_or_counted() {
         &show(&app, &s, 120, 40),
         &["INFO", "Unknown", "Resolved", "info only"],
     );
+}
+
+#[test]
+fn warning_counts_are_marked_when_temperature_or_a_notice_is_uncertain() {
+    let package = |celsius| {
+        ok(Thermal {
+            temps: vec![TempSensor {
+                driver: "coretemp".into(),
+                device: "coretemp.0".into(),
+                label: None,
+                role: TempRole::CpuPackage,
+                celsius,
+                high: Some(80.0),
+                critical: Some(100.0),
+            }],
+            ..Default::default()
+        })
+    };
+    let overview = |change: &dyn Fn(&mut Snapshot)| {
+        let mut s = rich();
+        change(&mut s);
+        show(&on(Screen::Overview, (80, 24)), &s, 80, 24)
+    };
+    let certain = ["Warnings 3 crit, 1 warn", "Stale agents 1 "];
+    let uncertain = ["Warnings 3+? crit, 1+? warn", "Stale agents 1+?"];
+    has(&overview(&|s| s.thermal = package(ok(40.0))), &certain);
+    // no sensor at all is not a failure to observe
+    has(
+        &overview(&|s| s.thermal = Observed::unsupported("sysfs/hwmon", reason::NOT_SUPPORTED)),
+        &certain,
+    );
+    has(
+        &overview(&|s| s.thermal = Observed::unavailable("sysfs/hwmon", reason::IO)),
+        &uncertain,
+    );
+    has(
+        &overview(&|s| s.thermal = Observed::pending("sysfs/hwmon")),
+        &uncertain,
+    );
+    has(
+        &overview(&|s| {
+            s.thermal = package(Observed::unavailable("sysfs/hwmon", reason::IO));
+        }),
+        &uncertain,
+    );
+    has(
+        &overview(&|s| {
+            let mut old = notice(NoticeKind::CpuTemperature, "was hot");
+            old.state = NoticeState::Unknown;
+            s.notices.push(old);
+        }),
+        &uncertain,
+    );
+}
+
+#[test]
+fn stale_agents_give_no_repository_count() {
+    let mut s = rich();
+    s.agents.status = Status::Stale;
+    let text = show(&on(Screen::Overview, (80, 24)), &s, 80, 24);
+    has(&text, &["Active repos Stale"]);
+    assert!(!text.contains("worktrees"), "{text}");
+}
+
+#[test]
+fn an_unknown_alert_does_not_blame_observation_alone() {
+    let mut s = rich();
+    for n in &mut s.notices {
+        n.state = NoticeState::Unknown;
+    }
+    let mut app = on(Screen::Network, (120, 40));
+    press(&mut app, &s, &[Char('v'), Down, Enter]);
+    let text = scrolled(&mut app, &s, (120, 40));
+    has(&text, &["cannot be evaluated now", "last warning"]);
 }
 
 #[test]
@@ -478,7 +559,16 @@ fn projects_keep_same_names_apart_and_never_show_partial_totals() {
         assert_eq!(app.project_sort, sort);
         let text = show(&app, &s, 120, 40);
         // the unverified row stays last whatever the order
-        assert!(text.find("same-name") < text.find("│ Unknown"), "{text}");
+        let row = |label: &str| {
+            text.lines()
+                .position(|l| l.contains('│') && l.contains(label))
+                .unwrap_or_else(|| panic!("{label}\n{text}"))
+        };
+        let unknown = row("│ Unknown");
+        assert!(
+            row("#1 same-name") < unknown && row("#2 same-name") < unknown,
+            "{text}"
+        );
     }
 }
 

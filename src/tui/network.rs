@@ -245,7 +245,8 @@ pub(super) fn detail_page(
             if n.state == NoticeState::Unknown {
                 lines.extend(field_wrapped(
                     "Note:",
-                    "the source cannot be observed now; values are the last seen".into(),
+                    "the condition cannot be evaluated now; values are from the last warning"
+                        .into(),
                     width,
                 ));
             }

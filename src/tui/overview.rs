@@ -6,7 +6,10 @@ use super::widgets::{
 use super::{agents, observe};
 use crate::{
     clock::Stamp,
-    collect::{agents::AgentKind, docker::Health, ollama::LoadedModel, storage::DiskUsage},
+    collect::{
+        agents::AgentKind, docker::Health, observe::sensors::TempRole, ollama::LoadedModel,
+        storage::DiskUsage,
+    },
     history::History,
     model::{Observed, Status, reason},
     notices::{NoticeKind, NoticeState, NoticeTarget, Severity},
@@ -189,9 +192,8 @@ pub(super) fn draw(
     let shown = usize::from(alerts.height);
     let mut messages = board.alerts;
     if messages.is_empty() {
-        let unknown = s.notices.iter().any(|n| n.state == NoticeState::Unknown);
         messages.push(Line::styled(
-            if all_sources_observed(s) && !unknown {
+            if all_sources_observed(s) {
                 "No active alerts"
             } else {
                 "No alerts from available data"
@@ -401,8 +403,9 @@ fn brief(s: &Snapshot, width: u16) -> Vec<Line<'static>> {
         }
         None => format!("Containers {}", status_word(s.containers.status)),
     };
+    // Stale agents keep no verified repository, so counting them would give 0
     let repositories = match &s.agents.value {
-        Some(list) => {
+        Some(list) if s.agents.status == Status::Ok => {
             let mut repos = BTreeSet::new();
             let mut trees = BTreeSet::new();
             for repo in list.agents.iter().filter_map(agents::verified) {
@@ -416,7 +419,7 @@ fn brief(s: &Snapshot, width: u16) -> Vec<Line<'static>> {
                 trees.len()
             )
         }
-        None => format!("Active repos {}", status_word(s.agents.status)),
+        _ => format!("Active repos {}", status_word(s.agents.status)),
     };
     let count = |severity| {
         active_warnings(&s.notices)
@@ -455,9 +458,21 @@ fn brief(s: &Snapshot, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Filesystems and agents, which every host can observe, were both read
+/// Filesystems, agents and any temperature sensor were read, and no notice is
+/// waiting to be evaluated again
 fn all_sources_observed(s: &Snapshot) -> bool {
-    s.mounts.status == Status::Ok
+    // a host without sensors is not one that failed to read them
+    let read = |status| matches!(status, Status::Ok | Status::Unsupported);
+    let temperature = read(s.thermal.status)
+        && s.thermal
+            .value
+            .iter()
+            .flat_map(|t| &t.temps)
+            .filter(|t| t.role == TempRole::CpuPackage)
+            .all(|t| read(t.celsius.status));
+    temperature
+        && s.notices.iter().all(|n| n.state != NoticeState::Unknown)
+        && s.mounts.status == Status::Ok
         && s.agents.status == Status::Ok
         && s.agents
             .value
