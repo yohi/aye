@@ -39,6 +39,7 @@ pub const MOUNTS: &str = "1 0 8:1 / / rw - ext4 /dev/a rw\n2 1 0:5 / /proc rw - 
 pub fn at(boot_ms: u64) -> Stamp {
     Stamp {
         boot_ms,
+        monotonic_ms: boot_ms,
         unix_ms: 1_000_000 + boot_ms,
     }
 }
@@ -388,6 +389,17 @@ pub fn snapshot() -> Snapshot {
         vec![Gpu {
             name: "Intel (i915)".into(),
             usage_percent: Observed::unsupported("sysfs", reason::NOT_SUPPORTED),
+            vendor: Some("Intel".into()),
+            model: Some("0x7d67".into()),
+            driver: Some("i915".into()),
+            integration: "Unknown".into(),
+            pci_address: Some("0000:00:02.0".into()),
+            device_nodes: vec!["card1".into()],
+            dedicated_memory_used: Observed::unsupported("sysfs", reason::NOT_SUPPORTED),
+            dedicated_memory_total: Observed::unsupported("sysfs", reason::NOT_SUPPORTED),
+            shared_memory_used: Observed::unsupported("sysfs", reason::NOT_SUPPORTED),
+            shared_memory_total: Observed::unsupported("sysfs", reason::NOT_SUPPORTED),
+            runtime_power_state: Observed::ok("suspended".into(), "sysfs", t),
         }],
         "sysfs",
         t,

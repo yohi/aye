@@ -93,6 +93,7 @@ fn deadline_is_a_single_budget() {
     let d = Deadline::new(&c, Duration::from_secs(2));
     c.set(Stamp {
         boot_ms: 2_500,
+        monotonic_ms: 2_500,
         unix_ms: 0,
     });
     assert_eq!(d.remaining(), Ok(Duration::from_millis(500)));

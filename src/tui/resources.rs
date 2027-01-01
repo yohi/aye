@@ -1,6 +1,6 @@
 use super::widgets::{
-    Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, WIDE, bar, field, history_plot,
-    missing, status_style, status_word, table_header, table_row, used_of, worded,
+    Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, WIDE, bar, field, field_wrapped,
+    history_plot, missing, status_style, status_word, table_header, table_row, used_of, worded,
 };
 use crate::{
     collect::{resources::Memory, storage::Filesystem},
@@ -43,10 +43,10 @@ pub(super) fn system_page(area: Rect, s: &Snapshot) -> Page {
         page.row([1], |_| [cpu]);
     }
     if area.width >= 70 {
-        page.row([1, 1], |_| [memory, gpu(s)]);
+        page.row([1, 1], |[_, gpu_width]| [memory, gpu(s, gpu_width)]);
     } else {
         page.row([1], |_| [memory]);
-        page.row([1], |_| [gpu(s)]);
+        page.row([1], |[gpu_width]| [gpu(s, gpu_width)]);
     }
     page.row([1], |[width]| [storage(s, width, false)]);
     page
@@ -148,12 +148,12 @@ pub(super) fn resources_page(area: Rect, s: &Snapshot, h: &History, boot_ms: u64
         page.row([1, 1], |_| [swap, load]);
     }
     if width >= WIDE {
-        page.row([3, 1], |[storage_width, _]| {
-            [storage(s, storage_width, true), gpu(s)]
+        page.row([3, 1], |[storage_width, gpu_width]| {
+            [storage(s, storage_width, true), gpu(s, gpu_width)]
         });
     } else {
         page.row([1], |[w]| [storage(s, w, true)]);
-        page.row([1], |_| [gpu(s)]);
+        page.row([1], |[w]| [gpu(s, w)]);
     }
     page
 }
@@ -299,7 +299,7 @@ fn cpu_identity(s: &Snapshot) -> Vec<Line<'static>> {
     lines
 }
 
-fn gpu(s: &Snapshot) -> Panel {
+fn gpu(s: &Snapshot, width: u16) -> Panel {
     let mut lines = match s.gpus.value.as_deref() {
         None => vec![Line::styled(missing(&s.gpus), status_style(s.gpus.status))],
         Some([]) => vec![field(
@@ -309,10 +309,49 @@ fn gpu(s: &Snapshot) -> Panel {
         Some(gpus) => gpus
             .iter()
             .flat_map(|g| {
-                [
-                    field("Device:", g.name.clone()),
-                    field("Usage:", worded(&g.usage_percent, percent)),
-                ]
+                let mut lines = vec![field(
+                    "Device:",
+                    format!(
+                        "{}{}",
+                        g.name,
+                        g.model
+                            .as_ref()
+                            .map_or_else(String::new, |model| format!(" {model}"))
+                    ),
+                )];
+                if width >= 90 {
+                    lines.push(field("Type:", g.integration.clone()));
+                    if let Some(address) = &g.pci_address {
+                        lines.push(field("PCI:", address.clone()));
+                    }
+                    if !g.device_nodes.is_empty() {
+                        lines.push(field("Nodes:", g.device_nodes.join(", ")));
+                    }
+                }
+                let memory = format!(
+                    "VRAM {} · Shared {}",
+                    memory_pair(&g.dedicated_memory_used, &g.dedicated_memory_total),
+                    memory_pair(&g.shared_memory_used, &g.shared_memory_total)
+                );
+                if width < 60 {
+                    lines.push(field(
+                        "Usage/PM:",
+                        format!(
+                            "{} · {}",
+                            worded(&g.usage_percent, percent),
+                            worded(&g.runtime_power_state, |state| state.clone())
+                        ),
+                    ));
+                    lines.extend(field_wrapped("Memory:", memory, width));
+                } else {
+                    lines.push(field("Usage:", worded(&g.usage_percent, percent)));
+                    lines.extend(field_wrapped("Memory:", memory, width));
+                    lines.push(field(
+                        "Power:",
+                        worded(&g.runtime_power_state, |state| state.clone()),
+                    ));
+                }
+                lines
             })
             .collect(),
     };
@@ -322,8 +361,54 @@ fn gpu(s: &Snapshot) -> Panel {
             Line::styled("Device list: Stale", status_style(Status::Stale)),
         );
     }
-    lines.push(field("VRAM:", "Unsupported".into()));
+    match s.npus.value.as_deref() {
+        Some(npus) if !npus.is_empty() => {
+            for npu in npus {
+                lines.push(field(
+                    "NPU:",
+                    format!(
+                        "{} · {}",
+                        npu.name,
+                        npu.driver.as_deref().unwrap_or("driver unknown")
+                    ),
+                ));
+                lines.extend(field_wrapped(
+                    "NPU status:",
+                    format!(
+                        "{} · Mem {} · PM {}",
+                        worded(&npu.usage_percent, percent),
+                        worded(&npu.memory_bytes, |bytes| fmt_bytes(*bytes)),
+                        worded(&npu.runtime_power_state, |state| state.clone())
+                    ),
+                    width,
+                ));
+            }
+        }
+        _ if s.npus.status != Status::Pending => {
+            lines.push(field("NPU:", status_word(s.npus.status).to_string()))
+        }
+        _ => {}
+    }
     Panel::new("GPU / Accelerator", lines)
+}
+
+fn memory_pair(used: &Observed<u64>, total: &Observed<u64>) -> String {
+    match (used.value, total.value) {
+        (Some(_), Some(_)) => format!(
+            "{} / {}",
+            worded(used, |bytes| fmt_bytes(*bytes)),
+            worded(total, |bytes| fmt_bytes(*bytes))
+        ),
+        (Some(_), None) => {
+            format!(
+                "{} used; total {}",
+                worded(used, |bytes| fmt_bytes(*bytes)),
+                worded(total, |bytes| fmt_bytes(*bytes))
+            )
+        }
+        (None, _) if used.status == Status::Unsupported => "Unsupported".into(),
+        (None, _) => status_word(used.status).to_string(),
+    }
 }
 
 // One column definition drives both the headers and cells for the two Storage panels.

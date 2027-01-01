@@ -5,7 +5,7 @@ use crate::{
         Roots,
         agents::{AgentList, AgentScanner},
         docker::{DockerSource, docker_endpoint, read_container_names},
-        gpu::{Gpu, read_gpus},
+        gpu::{Gpu, Npu, NpuSampler, read_gpus, read_npus},
         http::{Deadline, Endpoint},
         ollama::{LoadedModel, ollama_endpoint, read_loaded_models},
         resources::{
@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub load: Observed<[f64; 3]>,
     pub filesystems: Observed<Vec<Filesystem>>,
     pub gpus: Observed<Vec<Gpu>>,
+    #[serde(skip)]
+    pub npus: Observed<Vec<Npu>>,
     pub agents: Observed<AgentList>,
     pub container_names: Observed<BTreeMap<String, String>>,
     pub ollama: Observed<Vec<LoadedModel>>,
@@ -67,6 +69,7 @@ impl Snapshot {
             load: Observed::pending("proc"),
             filesystems: Observed::pending("mountinfo"),
             gpus: Observed::pending("sysfs"),
+            npus: Observed::pending("sysfs"),
             agents: Observed::pending("proc"),
             container_names: Observed::pending("docker"),
             ollama: Observed::pending("ollama"),
@@ -115,6 +118,18 @@ impl Snapshot {
             gpus: aged_with(&self.gpus, now, fast_ms, |list, why| {
                 for g in list {
                     mark_stale(&mut g.usage_percent, why);
+                    mark_stale(&mut g.dedicated_memory_used, why);
+                    mark_stale(&mut g.dedicated_memory_total, why);
+                    mark_stale(&mut g.shared_memory_used, why);
+                    mark_stale(&mut g.shared_memory_total, why);
+                    mark_stale(&mut g.runtime_power_state, why);
+                }
+            }),
+            npus: aged_with(&self.npus, now, fast_ms, |list, why| {
+                for npu in list {
+                    mark_stale(&mut npu.usage_percent, why);
+                    mark_stale(&mut npu.memory_bytes, why);
+                    mark_stale(&mut npu.runtime_power_state, why);
                 }
             }),
             agents,
@@ -364,6 +379,7 @@ struct ResourceContext {
     cpu: CpuSampler,
     topology_sample: Option<(Vec<u32>, Stamp)>,
     architecture_sampled: bool,
+    npu_sampler: NpuSampler,
 }
 
 impl Collector<ResourceContext> {
@@ -404,6 +420,16 @@ impl Collector<ResourceContext> {
             };
             let host = mounts.and_then(|mounts| read_host(roots, mounts, &probe_link));
             let gpus = mounts.and_then(|mounts| read_gpus(roots, now, mounts, &probe_link));
+            let npus = mounts.and_then(|mounts| {
+                read_npus(
+                    roots,
+                    now,
+                    &mut || config.clock.now(),
+                    mounts,
+                    &probe_link,
+                    &mut context.npu_sampler,
+                )
+            });
             Box::new(move |state| {
                 let (s, h) = (&mut state.snapshot, &mut state.history);
                 if let Ok(Some(percent)) = cpu {
@@ -430,6 +456,7 @@ impl Collector<ResourceContext> {
                 s.uptime_secs.update(uptime, now);
                 s.host.update(host, now);
                 s.gpus.update(gpus, now);
+                s.npus.update(npus, now);
             })
         },
         panicked: |context| {
@@ -445,6 +472,7 @@ impl Collector<ResourceContext> {
                 fail(&mut s.uptime_secs);
                 fail(&mut s.host);
                 fail(&mut s.gpus);
+                fail(&mut s.npus);
             })
         },
     };
@@ -561,6 +589,7 @@ mod tests {
         .unwrap();
         let now = Stamp {
             boot_ms: 100,
+            monotonic_ms: 100,
             unix_ms: 1_000,
         };
         let clock = Arc::new(TestClock(Mutex::new(now)));
@@ -604,10 +633,12 @@ mod tests {
     fn transient_logical_cpu_failure_keeps_the_previous_observation() {
         let now = Stamp {
             boot_ms: 100,
+            monotonic_ms: 100,
             unix_ms: 1_000,
         };
         let previous_at = Stamp {
             boot_ms: 90,
+            monotonic_ms: 90,
             unix_ms: 990,
         };
         let core = LogicalCpu {

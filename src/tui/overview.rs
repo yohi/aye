@@ -276,13 +276,35 @@ fn draw_tiles(
         "GPU".to_string()
     };
     let gpu = panel(buf, gpu, &label);
-    let gpu_lines = match gpus.first() {
-        Some(device) => vec![
-            field("Usage", worded(&device.usage_percent, percent)),
-            Line::raw(fit_head(&device.name, usize::from(gpu.width))),
-        ],
+    let mut gpu_lines = match gpus.first() {
+        Some(device) => {
+            let name = format!(
+                "{}{}",
+                device.name,
+                device
+                    .model
+                    .as_ref()
+                    .map_or_else(String::new, |model| format!(" {model}"))
+            );
+            vec![
+                field("Usage", worded(&device.usage_percent, percent)),
+                Line::raw(fit_head(&name, usize::from(gpu.width))),
+            ]
+        }
         None => vec![Line::styled(missing(&s.gpus), status_style(s.gpus.status))],
     };
+    if let Some(npu) = s.npus.value.as_deref().and_then(|npus| npus.first()) {
+        gpu_lines.push(field(
+            "NPU",
+            format!(
+                "{} {}",
+                status_word(s.npus.status),
+                worded(&npu.usage_percent, percent)
+            ),
+        ));
+    } else {
+        gpu_lines.push(field("NPU", status_word(s.npus.status).to_string()));
+    }
     Paragraph::new(gpu_lines)
         .wrap(Wrap { trim: true })
         .render(gpu, buf);

@@ -20,6 +20,7 @@ pub mod reason {
     pub const PARTIAL: &str = "some agents not measured";
     pub const UNVERIFIED: &str = "cannot verify safely";
     pub const NO_GPU: &str = "no GPU detected";
+    pub const NO_NPU: &str = "no NPU detected";
     pub const NOT_SUPPORTED: &str = "not supported";
     pub const REMOTE: &str = "remote filesystem";
     pub const UNIX_ONLY: &str = "only unix sockets are supported";

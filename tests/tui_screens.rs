@@ -2,6 +2,7 @@ mod support;
 use aye::{
     collect::{
         agents::{AgentKind, AgentList, Environment},
+        gpu::Npu,
         repository::{DirectoryId, Head, Repository, Worktree, WorktreeId},
         resources::{CpuTopology, CpuUsage, LogicalCpu},
     },
@@ -76,6 +77,110 @@ fn system_reports_topology_and_resources_scroll_to_high_cpu_ids() {
     has(&show(&app, &s, 80, 24), &["CPU 71"]);
     press(&mut app, &s, &[Down; 40]);
     has(&show(&app, &s, 80, 24), &["Swap", "Cache:"]);
+}
+
+#[test]
+fn accelerator_panels_show_npu_usage_memory_and_power_state() {
+    let mut s = snapshot();
+    s.npus = Observed::ok(
+        vec![Npu {
+            name: "Intel NPU (AD1D)".into(),
+            driver: Some("intel_vpu".into()),
+            pci_address: Some("0000:00:0b.0".into()),
+            usage_percent: Observed::ok(12.5, "sysfs/ivpu", at(0)),
+            memory_bytes: Observed::ok(4096, "sysfs/ivpu", at(0)),
+            runtime_power_state: Observed::ok("suspended".into(), "sysfs", at(0)),
+        }],
+        "sysfs",
+        at(0),
+    );
+    let gpu = &mut s.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = Observed::ok(4096, "sysfs", at(0));
+    gpu.dedicated_memory_total = Observed::ok(8192, "sysfs", at(0));
+    gpu.shared_memory_used = Observed::ok(1024, "sysfs", at(0));
+    gpu.shared_memory_total = Observed::ok(4096, "sysfs", at(0));
+    let overview = show(&on(Screen::Overview), &s, 160, 50);
+    let system = show(&on(Screen::System), &s, 160, 50);
+    let resources = show(&on(Screen::Resources), &s, 160, 50);
+    let overview_npu = overview
+        .lines()
+        .find(|line| line.contains("NPU"))
+        .expect("Overview should have an NPU row");
+    assert!(overview_npu.contains("12%"), "{overview_npu}");
+    let system_lines: Vec<_> = system.lines().collect();
+    let system_npu_index = system_lines
+        .iter()
+        .position(|line| line.contains("NPU status:"))
+        .expect("System should have an NPU status row");
+    let system_npu = system_lines[system_npu_index..=system_npu_index + 1].join("\n");
+    assert!(
+        system_npu.contains("12%") && system_npu.contains("suspended"),
+        "{system_npu}"
+    );
+    let resources_lines: Vec<_> = resources.lines().collect();
+    let resources_npu_index = resources_lines
+        .iter()
+        .position(|line| line.contains("NPU status:"))
+        .expect("Resources should have an NPU status row");
+    let resources_npu = resources_lines[resources_npu_index..=resources_npu_index + 1].join("\n");
+    assert!(
+        resources_npu.contains("12%")
+            && resources_npu.contains("4K")
+            && resources_npu.contains("suspended"),
+        "{resources_npu}"
+    );
+    let resources_memory_index = resources_lines
+        .iter()
+        .position(|line| line.contains("Memory:"))
+        .expect("Resources should have a GPU memory row");
+    let resources_memory =
+        resources_lines[resources_memory_index..=resources_memory_index + 2].join("\n");
+    assert!(
+        resources_memory.contains("VRAM 4K / 8K") && resources_memory.contains("Shared 1K / 4K"),
+        "{resources_memory}"
+    );
+}
+
+#[test]
+fn gpu_memory_panel_distinguishes_current_stale_and_unavailable_totals() {
+    let mut current = snapshot();
+    let gpu = &mut current.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = Observed::ok(4096, "sysfs", at(0));
+    gpu.dedicated_memory_total = Observed::ok(8192, "sysfs", at(0));
+    gpu.shared_memory_used = Observed::ok(1024, "sysfs", at(0));
+    gpu.shared_memory_total = Observed::ok(4096, "sysfs", at(0));
+    let text = show(&on(Screen::System), &current, 160, 50);
+    assert!(text.contains("VRAM 4K / 8K · Shared 1K / 4K"), "{text}");
+    assert!(!text.contains("Stale"), "{text}");
+
+    let stale = |value| {
+        let mut observed = Observed::ok(value, "sysfs", at(0));
+        observed.status = Status::Stale;
+        observed.reason = Some(reason::EXPIRED);
+        observed
+    };
+    let mut both_stale = current.clone();
+    let gpu = &mut both_stale.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = stale(4096);
+    gpu.dedicated_memory_total = stale(8192);
+    let text = show(&on(Screen::System), &both_stale, 160, 50);
+    assert!(text.contains("VRAM 4K Stale / 8K Stale"), "{text}");
+
+    let mut one_stale = current.clone();
+    let gpu = &mut one_stale.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = stale(4096);
+    gpu.shared_memory_total = stale(4096);
+    let text = show(&on(Screen::System), &one_stale, 160, 50);
+    assert!(
+        text.contains("VRAM 4K Stale / 8K · Shared 1K / 4K Stale"),
+        "{text}"
+    );
+
+    let unavailable = show(&on(Screen::System), &snapshot(), 160, 50);
+    assert!(
+        unavailable.contains("VRAM Unsupported · Shared Unsupported"),
+        "{unavailable}"
+    );
 }
 
 #[test]
