@@ -9,8 +9,8 @@ use crate::{
     model::{Observed, Status, reason},
     store::Snapshot,
     view::{
-        Row, agent_count, agent_rows, alert_line, fit_head, fmt_bytes, no_agents_message, percent,
-        project_name, short,
+        Row, agent_count, agent_rows, alert_line, fit_head, fit_tail, fmt_bytes, no_agents_message,
+        percent, project_name, short,
     },
 };
 use ratatui::{
@@ -379,7 +379,7 @@ fn draw_top_agents(
     let rss = if width >= 30 { 5 } else { 0 };
     let rank = if width >= 34 { 2 } else { 0 };
     let name = if width >= 42 { 14 } else { 11 };
-    let project = if width >= 36 {
+    let project_width = if width >= 36 {
         width.saturating_sub(name + rss + rank + 6 + 4).min(25)
     } else {
         0
@@ -387,7 +387,7 @@ fn draw_top_agents(
     let cols = [
         Column::number("#", rank),
         Column::text("AGENT", name),
-        Column::text("PROJECT", project),
+        Column::text("PROJECT", project_width),
         Column::number("CPU/1C", 6),
         Column::number("RSS~", rss),
     ];
@@ -418,6 +418,11 @@ fn draw_top_agents(
                 cpu,
                 rss,
             ),
+        };
+        let project = if project_width == 0 {
+            project
+        } else {
+            fit_tail(&project, project_width)
         };
         let cells = [
             format!("{}", i + 1),

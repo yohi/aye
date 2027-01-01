@@ -112,11 +112,11 @@ pub(super) fn field(label: &str, value: String) -> Line<'static> {
 
 pub(super) fn field_wrapped(label: &str, value: String, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width).max(2);
+    let value = crate::view::clean(&value);
     if label.width() + 1 + value.width() <= width {
         return vec![field(label, value)];
     }
     let mut lines = vec![Line::styled(label.to_owned(), DIM)];
-    let value = crate::view::clean(&value);
     let mut start = 0;
     let mut used = 0;
     for (i, ch) in value.char_indices() {
@@ -420,7 +420,7 @@ pub(super) fn missing<T>(o: &Observed<T>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DIM, GRAPH, graph_ascii, history_plot, status_style};
+    use super::{DIM, GRAPH, field_wrapped, graph_ascii, history_plot, status_style};
     use crate::{history::Series, model::Status};
     use ratatui::style::Color;
 
@@ -458,5 +458,13 @@ mod tests {
         assert_eq!(status_style(Status::Unsupported), DIM);
         assert_eq!(status_style(Status::Unknown).fg, Some(Color::Magenta));
         assert_eq!(status_style(Status::Ok).fg, Some(Color::Rgb(34, 211, 201)));
+    }
+
+    #[test]
+    fn field_wrapped_measures_and_renders_the_cleaned_value() {
+        let lines = field_wrapped("L:", "\0ab".into(), 3);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].to_string(), "?ab");
+        assert!(lines[1].width() <= 3);
     }
 }

@@ -330,8 +330,6 @@ impl Search<'_> {
         };
         let repository_root = if common_dir.file_name() == Some(OsStr::new(".git")) {
             common_dir.parent().ok_or(INVALID)?
-        } else if marker.is_some() && common_dir == git_dir {
-            root
         } else {
             &common_dir
         };
@@ -502,6 +500,7 @@ mod tests {
         let mounts = MountTable {
             mounts: vec![Mount {
                 id: mount,
+                parent_id: 0,
                 path: base.clone(),
                 fs_type: "tmpfs".into(),
                 kind: MountKind::Tmpfs,

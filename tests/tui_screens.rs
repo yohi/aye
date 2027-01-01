@@ -300,6 +300,61 @@ fn worktree_branch_column_does_not_show_agent_kinds_for_unverified_or_bare_rows(
     has(&show(&app, &s, 120, 40), &["Agent Details: claude"]);
 }
 
+#[test]
+fn group_details_show_head_disagreement_for_worktrees_and_repositories() {
+    let mut s = snapshot();
+    let agents = &mut s.agents.value.as_mut().unwrap().agents;
+    agents.truncate(2);
+    let id = DirectoryId {
+        mount: 1,
+        major: 8,
+        minor: 2,
+        inode: 100,
+    };
+    for (index, agent) in agents.iter_mut().enumerate() {
+        agent.environment = Environment::Host;
+        agent.repository = Observed::ok(
+            Repository {
+                id,
+                root: "/code/repo".into(),
+                git_dir: "/code/repo/.git".into(),
+                common_dir: "/code/repo/.git".into(),
+                head: Head::Branch(if index == 0 { "main" } else { "feature" }.into()),
+                worktree: Some(Worktree {
+                    id: WorktreeId {
+                        root: DirectoryId { inode: 101, ..id },
+                        git_dir: DirectoryId { inode: 102, ..id },
+                    },
+                    root: "/code/repo".into(),
+                }),
+            }
+            .into(),
+            "git metadata",
+            at(0),
+        );
+    }
+
+    let mut worktree_app = on(Screen::Agents);
+    press(&mut worktree_app, &s, &[Char('v'), Char('v'), Char('v')]);
+    has(&show(&worktree_app, &s, 120, 40), &["Changed during scan"]);
+    press(&mut worktree_app, &s, &[Down, Enter]);
+    has(
+        &show(&worktree_app, &s, 120, 40),
+        &["Worktree Details", "Changed during scan"],
+    );
+
+    let mut repository_app = on(Screen::Agents);
+    press(
+        &mut repository_app,
+        &s,
+        &[Char('v'), Char('v'), Down, Enter],
+    );
+    has(
+        &show(&repository_app, &s, 120, 40),
+        &["Repository Details", "Changed during scan"],
+    );
+}
+
 fn has(t: &str, wants: &[&str]) {
     for w in wants {
         assert!(t.contains(w), "{w}\n{t}");
@@ -470,6 +525,19 @@ fn llm_details_track_the_selected_model_beside_runtime_information() {
         "{text}"
     );
     has(&text, &["Model Details: other-model", "8192", "Cloud LLMs"]);
+}
+
+#[test]
+fn model_list_names_keep_their_suffix_when_the_column_is_truncated() {
+    let mut s = snapshot();
+    let name = "registry/team/very-long-model-name-with-tag-v7";
+    s.ollama.value.as_mut().unwrap()[0].name = name.into();
+    let text = show(&on(Screen::Llms), &s, 160, 50);
+    let row = text
+        .lines()
+        .find(|line| line.contains("registry/team"))
+        .expect("model table row");
+    assert!(row.contains("tag-v7"), "{row}");
 }
 
 #[test]
@@ -669,6 +737,32 @@ fn system_and_resources_show_sections_tables_and_graph_ranges() {
             "GPU",
         ],
     );
+}
+
+#[test]
+fn medium_resources_gives_load_average_a_full_row_without_changing_other_widths() {
+    let s = snapshot();
+    let medium = show(&on(Screen::Resources), &s, 79, 40);
+    assert!(
+        medium.contains("1.92  2.10  1.88"),
+        "medium layout clipped load average values:\n{medium}"
+    );
+    assert!(
+        medium.contains("Swap") && medium.contains("1.0/8.0G"),
+        "{medium}"
+    );
+    for width in [60, 79] {
+        let short = show(&on(Screen::Resources), &s, width, 24);
+        assert!(
+            short.contains("1.92  2.10  1.88"),
+            "width {width}:\n{short}"
+        );
+    }
+
+    let narrow = show(&on(Screen::Resources), &s, 59, 40);
+    assert!(narrow.contains("Load Average"));
+    let wide = show(&on(Screen::Resources), &s, 80, 24);
+    assert!(wide.contains("Swap / Load Average"));
 }
 
 #[test]

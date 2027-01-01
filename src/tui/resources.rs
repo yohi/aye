@@ -141,7 +141,8 @@ pub(super) fn resources_page(area: Rect, s: &Snapshot, h: &History, boot_ms: u64
         );
         page.row([1, 1], |_| [memory, combined]);
     } else if width >= 60 {
-        page.row([2, 1, 1], |_| [memory, swap, load]);
+        page.row([1], |_| [load]);
+        page.row([2, 1], |_| [memory, swap]);
     } else {
         page.row([1], |_| [memory]);
         page.row([1, 1], |_| [swap, load]);

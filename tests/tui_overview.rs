@@ -209,6 +209,22 @@ fn hostile_names_do_not_break_columns() {
 }
 
 #[test]
+fn wide_overview_project_names_keep_their_suffix() {
+    let mut s = snapshot();
+    s.agents.value.as_mut().unwrap().agents[0].project = Observed::ok(
+        Project::Dir("prefix-that-is-long-enough-to-hide-the-tail-XYZ".into()),
+        "proc",
+        at(0),
+    );
+    let rendered = lines(&screen(&App::default(), &s, 160, 50));
+    let row = rendered
+        .iter()
+        .find(|line| line.contains("100%") && line.contains("opencode"))
+        .expect("top agent row");
+    assert!(row.contains("tail-XYZ"), "{row}");
+}
+
+#[test]
 fn selection_is_clamped_when_agents_exit() {
     let (mut app, mut s) = (App::default(), snapshot());
     app.screen = Screen::Agents;

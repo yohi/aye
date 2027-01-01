@@ -480,27 +480,33 @@ fn git_agent(f: &FakeRoot, pid: u32, start: u64, cwd: &str, ns: &'static str) {
     f.link(&format!("proc/{pid}/root"), "/");
 }
 
-fn real_mounts(f: &FakeRoot) {
-    // Use the kernel's IDs for the real fixture mounts; the simulated table
-    // exposes tmpfs directly rather than through the host's /dev pseudo mount.
-    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-    let mounts: Vec<_> = text
-        .lines()
-        .filter(|line| {
-            matches!(
-                line.split_whitespace().nth(4),
-                Some("/" | "/tmp" | "/dev/shm" | "/proc")
-            )
-        })
-        .collect();
-    f.write("proc/self/mountinfo", &mounts.join("\n"));
+fn fixture_mounts(f: &FakeRoot) {
+    let statx_mount_id = |path: &Path| {
+        rustix::fs::statx(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::AtFlags::empty(),
+            rustix::fs::StatxFlags::MNT_ID,
+        )
+        .unwrap()
+        .stx_mnt_id
+    };
+    let fixture = f.path("");
+    let fixture_id = statx_mount_id(&fixture);
+    let proc_id = statx_mount_id(Path::new("/proc"));
+    let mounts = format!(
+        "{fixture_id} 0 0:0 / {} rw - ext4 fixture rw\n\
+         {proc_id} 0 0:5 / /proc rw - proc proc rw\n",
+        fixture.display()
+    );
+    f.write("proc/self/mountinfo", &mounts);
     f.link("proc/self/root", "/");
 }
 
 #[test]
 fn git_identity_joins_a_linked_worktree_without_joining_same_names_or_namespaces() {
     let f = FakeRoot::new();
-    real_mounts(&f);
+    fixture_mounts(&f);
     git_fixture(&f, "home/a/repo/.git", "ref: refs/heads/main\n");
     git_fixture(&f, "home/b/repo/.git", "ref: refs/heads/other\n");
     f.write(
@@ -537,9 +543,38 @@ fn git_identity_joins_a_linked_worktree_without_joining_same_names_or_namespaces
 }
 
 #[test]
+fn split_git_directory_keeps_main_and_linked_repository_roots_equal() {
+    let f = FakeRoot::new();
+    fixture_mounts(&f);
+    git_fixture(&f, "home/metadata/repo", "ref: refs/heads/main\n");
+    f.write("home/a/repo/.git", "gitdir: ../../metadata/repo\n");
+    f.write(
+        "home/topic/.git",
+        "gitdir: ../metadata/repo/worktrees/topic\n",
+    );
+    f.write("home/metadata/repo/worktrees/topic/commondir", "../..\n");
+    f.write(
+        "home/metadata/repo/worktrees/topic/gitdir",
+        &format!("{}\n", f.path("home/topic/.git").display()),
+    );
+    f.write(
+        "home/metadata/repo/worktrees/topic/HEAD",
+        "0123456789abcdef0123456789abcdef01234567\n",
+    );
+    git_agent(&f, 1, 100, "home/a/repo", "mnt:[1]");
+    git_agent(&f, 2, 100, "home/topic", "mnt:[1]");
+
+    let agents = scan(&f).agents;
+    let main = agents[0].repository.value.as_ref().unwrap();
+    let linked = agents[1].repository.value.as_ref().unwrap();
+    assert_eq!(main.id, linked.id);
+    assert_eq!(main.root, linked.root);
+}
+
+#[test]
 fn git_scan_revalidates_branch_changes_and_never_follows_a_replaced_metadata_link() {
     let f = FakeRoot::new();
-    real_mounts(&f);
+    fixture_mounts(&f);
     git_fixture(&f, "home/repo/.git", "ref: refs/heads/main\n");
     git_agent(&f, 1, 100, "home/repo", "mnt:[1]");
     let mut scanner = AgentScanner::new(f.roots());
@@ -560,7 +595,7 @@ fn git_scan_revalidates_branch_changes_and_never_follows_a_replaced_metadata_lin
 #[test]
 fn git_discovery_stops_at_nested_repositories_and_understands_submodules_and_bare() {
     let f = FakeRoot::new();
-    real_mounts(&f);
+    fixture_mounts(&f);
     git_fixture(&f, "home/outer/.git", "ref: refs/heads/main\n");
     git_fixture(&f, "home/outer/nested/.git", "ref: refs/heads/inner\n");
     git_fixture(
@@ -593,7 +628,7 @@ fn git_discovery_stops_at_nested_repositories_and_understands_submodules_and_bar
 #[test]
 fn git_references_fail_closed_on_mounts_and_unreadable_or_malformed_metadata() {
     let f = FakeRoot::new();
-    real_mounts(&f);
+    fixture_mounts(&f);
     git_fixture(&f, "home/path/.git", "ref: refs/heads/main\n");
     git_agent(&f, 1, 100, "home/path", "mnt:[1]");
     f.deny("home/path/.git/HEAD");
@@ -632,7 +667,7 @@ fn git_references_fail_closed_on_mounts_and_unreadable_or_malformed_metadata() {
 #[test]
 fn git_cache_shares_verified_cwd_and_refreshes_at_expiry_and_after_pid_reuse() {
     let f = FakeRoot::new();
-    real_mounts(&f);
+    fixture_mounts(&f);
     git_fixture(&f, "home/first/.git", "ref: refs/heads/main\n");
     git_fixture(&f, "home/next/.git", "ref: refs/heads/next\n");
     for pid in [1, 2] {

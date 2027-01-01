@@ -41,6 +41,7 @@ pub enum MountKind {
 #[derive(Clone, Debug)]
 pub struct Mount {
     pub id: u64,
+    pub parent_id: u64,
     pub path: PathBuf,
     pub fs_type: String,
     pub kind: MountKind,
@@ -82,6 +83,10 @@ impl MountTable {
                     .map_err(|_| INVALID)?
                     .parse()
                     .map_err(|_| INVALID)?,
+                parent_id: std::str::from_utf8(fields[1])
+                    .map_err(|_| INVALID)?
+                    .parse()
+                    .map_err(|_| INVALID)?,
                 path,
                 kind: kind_of(&fs_type),
                 fs_type,
@@ -104,9 +109,38 @@ impl MountTable {
         let nearest = self
             .mounts
             .iter()
-            .filter(|m| path.starts_with(&m.path))
+            .filter(|m| path.starts_with(&m.path) && self.is_visible(m))
             .max_by_key(|m| m.path.as_os_str().len())?;
         (nearest.id == id).then_some(nearest.path.as_path())
+    }
+
+    fn is_visible(&self, mount: &Mount) -> bool {
+        let mut current = mount;
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(current.id) {
+                return false;
+            }
+            let topmost = self
+                .mounts
+                .iter()
+                .rev()
+                .find(|candidate| candidate.path == current.path);
+            if topmost.is_none_or(|topmost| topmost.id != current.id) {
+                return false;
+            }
+            if current.parent_id == 0 {
+                return true;
+            }
+            let Some(parent) = self
+                .mounts
+                .iter()
+                .find(|candidate| candidate.id == current.parent_id)
+            else {
+                return current.path == Path::new("/");
+            };
+            current = parent;
+        }
     }
 
     /// sysfsの中を読む収集用。is_safeの条件に加えて、sysfsのマウントだけを通す
@@ -309,6 +343,7 @@ mod tests {
             mounts: vec![
                 Mount {
                     id: 10,
+                    parent_id: 0,
                     path: PathBuf::from("/work"),
                     fs_type: "ext4".into(),
                     kind: MountKind::Local,
@@ -316,6 +351,7 @@ mod tests {
                 },
                 Mount {
                     id: 11,
+                    parent_id: 0,
                     path: PathBuf::from("/work"),
                     fs_type: "ext4".into(),
                     kind: MountKind::Local,
@@ -329,6 +365,39 @@ mod tests {
         assert_eq!(
             table.verified_mount(Path::new("/work/project"), 11),
             Some(Path::new("/work"))
+        );
+    }
+
+    #[test]
+    fn verified_mount_ignores_descendants_of_a_covered_parent_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path().join("proc");
+        std::fs::create_dir_all(proc.join("self")).unwrap();
+        std::fs::write(
+            proc.join("self/mountinfo"),
+            concat!(
+                "1 99 8:1 / / rw - ext4 /dev/root rw\n",
+                "10 1 8:2 / /work rw - ext4 /dev/old rw\n",
+                "11 10 8:3 / /work/child rw - ext4 /dev/hidden rw\n",
+                "12 1 8:4 / /work rw - ext4 /dev/visible rw\n",
+            ),
+        )
+        .unwrap();
+        let table = MountTable::read(&Roots {
+            proc,
+            sys: temp.path().join("sys"),
+            etc: temp.path().join("etc"),
+            home: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            table.verified_mount(Path::new("/work/child/project"), 12),
+            Some(Path::new("/work"))
+        );
+        assert_eq!(
+            table.verified_mount(Path::new("/work/child/project"), 11),
+            None
         );
     }
 }

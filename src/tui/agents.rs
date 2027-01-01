@@ -87,6 +87,21 @@ impl Group<'_> {
             "Changed during scan"
         }
     }
+
+    fn worktree_head(&self, id: WorktreeId) -> &str {
+        let mut repos = self.agents.iter().filter_map(|agent| {
+            let repo = verified(agent)?;
+            (repo.worktree.as_ref()?.id == id).then_some(repo)
+        });
+        let Some(first) = repos.next() else {
+            return "n/a";
+        };
+        if repos.all(|repo| repo.head == first.head) {
+            first.head.label()
+        } else {
+            "Changed during scan"
+        }
+    }
 }
 
 fn path_name(path: &Path) -> String {
@@ -831,7 +846,7 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
         width,
     ));
     if let Some(repo) = a.repository.value.as_deref() {
-        repository_details(&mut lines, repo, width);
+        repository_details(&mut lines, repo, width, None);
     }
     let mut page = Page::new(area);
     page.row([1], |_| {
@@ -843,14 +858,23 @@ pub(super) fn detail_page(area: Rect, s: &Snapshot, a: &Agent) -> Page {
     page
 }
 
-fn repository_details(lines: &mut Vec<Line<'static>>, repo: &Repository, width: u16) {
+fn repository_details(
+    lines: &mut Vec<Line<'static>>,
+    repo: &Repository,
+    width: u16,
+    head: Option<&str>,
+) {
     for (label, path) in [
         ("Git dir:", &repo.git_dir),
         ("Common dir:", &repo.common_dir),
     ] {
         lines.extend(field_wrapped(label, path.display().to_string(), width));
     }
-    lines.extend(field_wrapped("HEAD:", repo.head.label().into(), width));
+    lines.extend(field_wrapped(
+        "HEAD:",
+        head.unwrap_or_else(|| repo.head.label()).into(),
+        width,
+    ));
     lines.extend(field_wrapped("Repository ID:", repo.id.label(), width));
     if let Some(tree) = &repo.worktree {
         lines.extend(field_wrapped(
@@ -881,7 +905,7 @@ pub(super) fn group_page(area: Rect, group: &Group<'_>) -> Page {
     lines.extend(field_wrapped("Agent types:", group.kinds(), width));
     lines.push(Line::styled("RSS may include shared memory", DIM));
     if is_worktree {
-        repository_details(&mut lines, group.repo, width);
+        repository_details(&mut lines, group.repo, width, Some(group.head()));
     } else {
         lines.extend(field_wrapped(
             "Common dir:",
@@ -899,7 +923,7 @@ pub(super) fn group_page(area: Rect, group: &Group<'_>) -> Page {
             if let Some(tree) = &repo.worktree {
                 lines.extend(field_wrapped(
                     "Worktree:",
-                    format!("{} · {}", tree.root.display(), repo.head.label()),
+                    format!("{} · {}", tree.root.display(), group.worktree_head(tree.id)),
                     width,
                 ));
             }
