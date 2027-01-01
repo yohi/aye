@@ -1,0 +1,183 @@
+//! Energy counters of the Linux powercap framework (Intel and AMD RAPL).
+//! RAPL reports what the processor estimates for each domain; it is not the
+//! power drawn by the whole computer.
+
+use super::{Sysfs, complete, due, interval_secs};
+use crate::{
+    clock::Stamp,
+    collect::{
+        INVALID, Roots,
+        storage::{MountTable, Probe},
+    },
+    model::{Failure, Observed, reason},
+};
+use std::{collections::BTreeMap, path::PathBuf};
+
+const SOURCE: &str = "sysfs/powercap";
+const MAX_ENTRIES: usize = 64;
+const MAX_DOMAINS: usize = 32;
+/// No domain draws this much, so a larger delta is not real consumption.
+const MAX_WATTS: f64 = 2_000.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PowerDomain {
+    /// e.g. intel-rapl:0:0
+    pub id: String,
+    /// e.g. package-0, core, uncore, dram, psys
+    pub name: String,
+    /// Domain that already includes this one
+    pub parent: Option<String>,
+    /// Average over the last interval
+    pub watts: Observed<f64>,
+    pub energy_joules: Option<f64>,
+}
+
+/// CPU package total. Subdomains are inside their package and psys covers
+/// more than the CPU, so neither is added.
+pub fn package_power(domains: &[PowerDomain]) -> Observed<f64> {
+    let packages: Vec<_> = domains
+        .iter()
+        .filter(|d| d.parent.is_none() && d.name.starts_with("package-"))
+        .map(|d| &d.watts)
+        .collect();
+    let now = Stamp {
+        boot_ms: packages
+            .iter()
+            .filter_map(|o| o.observed_boot_ms)
+            .min()
+            .unwrap_or(0),
+        unix_ms: packages
+            .iter()
+            .filter_map(|o| o.observed_at_ms)
+            .min()
+            .unwrap_or(0),
+        monotonic_ms: 0,
+    };
+    complete(&packages, SOURCE, now, |watts| watts.iter().sum())
+}
+
+struct Zone {
+    id: String,
+    dir: PathBuf,
+    name: String,
+    max_uj: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct PowerSampler {
+    zones: Vec<Zone>,
+    discovered_at: Option<u64>,
+    previous: BTreeMap<String, (u64, Stamp)>,
+}
+
+impl PowerSampler {
+    pub fn sample(
+        &mut self,
+        r: &Roots,
+        mounts: &MountTable,
+        probe: Probe<'_>,
+        now: Stamp,
+    ) -> Result<Vec<PowerDomain>, Failure> {
+        let sysfs = Sysfs { mounts, probe };
+        let missing = Failure::Unsupported(reason::NOT_REPORTED);
+        if due(self.discovered_at, now) {
+            match discover(sysfs, r) {
+                Ok(zones) => self.zones = zones,
+                Err(Failure::Definite(reason::NOT_FOUND)) => return Err(missing),
+                Err(e) => return Err(e),
+            }
+            self.discovered_at = Some(now.boot_ms);
+        }
+        if self.zones.is_empty() {
+            return Err(missing);
+        }
+        let mut domains = Vec::with_capacity(self.zones.len());
+        for zone in &self.zones {
+            let energy = sysfs.number::<u64>(&zone.dir.join("energy_uj"));
+            let watts = match energy {
+                Ok(energy) => {
+                    let before = self.previous.insert(zone.id.clone(), (energy, now));
+                    match watts(before, energy, zone.max_uj, now) {
+                        Some(Ok(w)) => Observed::ok(w, SOURCE, now),
+                        Some(Err(e)) => Observed::from_result(Err(e), SOURCE, now),
+                        None => Observed::pending(SOURCE),
+                    }
+                }
+                Err(e) => {
+                    self.previous.remove(&zone.id);
+                    Observed::from_result(Err(e), SOURCE, now)
+                }
+            };
+            domains.push(PowerDomain {
+                id: zone.id.clone(),
+                name: zone.name.clone(),
+                parent: (zone.id.matches(':').count() > 1)
+                    .then(|| zone.id.rsplit_once(':').map(|(p, _)| p.to_string()))
+                    .flatten(),
+                watts,
+                energy_joules: energy.ok().map(|uj| uj as f64 / 1_000_000.0),
+            });
+        }
+        Ok(domains)
+    }
+}
+
+fn watts(
+    before: Option<(u64, Stamp)>,
+    energy: u64,
+    max: Option<u64>,
+    now: Stamp,
+) -> Option<Result<f64, Failure>> {
+    let (old, at) = before?;
+    let seconds = interval_secs(at, now)?;
+    let limit_uj = MAX_WATTS * 1_000_000.0 * seconds;
+    let delta = match energy.checked_sub(old) {
+        Some(delta) => delta,
+        None => {
+            // A wrap starts near the top and lands near zero. Anything else is
+            // a reset, and the interval is not measured.
+            let max = max?;
+            let room = max.checked_sub(old)?;
+            if room as f64 > limit_uj || energy as f64 > limit_uj {
+                return None;
+            }
+            room.checked_add(energy)?
+        }
+    };
+    Some(if delta as f64 > limit_uj {
+        Err(INVALID)
+    } else {
+        Ok(delta as f64 / 1_000_000.0 / seconds)
+    })
+}
+
+fn discover(sysfs: Sysfs<'_>, r: &Roots) -> Result<Vec<Zone>, Failure> {
+    let class = r.sys.join("class/powercap");
+    let mut zones = Vec::new();
+    for entry in sysfs.list(&class, MAX_ENTRIES)? {
+        let Some(id) = entry.to_str().filter(|n| n.contains(':')) else {
+            continue;
+        };
+        let dir = class.join(id);
+        let Ok(name) = sysfs.text(&dir.join("name")) else {
+            continue;
+        };
+        if zones.len() == MAX_DOMAINS {
+            return Err(Failure::Definite(reason::INCOMPLETE));
+        }
+        zones.push(Zone {
+            id: id.to_string(),
+            max_uj: sysfs.number(&dir.join("max_energy_range_uj")).ok(),
+            dir,
+            name,
+        });
+    }
+    // The MMIO interface reports the same package a second time.
+    let names: Vec<String> = zones
+        .iter()
+        .filter(|z| !z.id.starts_with("intel-rapl-mmio"))
+        .map(|z| z.name.clone())
+        .collect();
+    zones.retain(|z| !z.id.starts_with("intel-rapl-mmio") || !names.contains(&z.name));
+    Ok(zones)
+}

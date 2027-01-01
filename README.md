@@ -3,6 +3,7 @@
 Linux PCのリソースと、AI Agent・ローカルLLMの稼働状況を1画面で見るための、読み取り専用のTUI/CLIです。端末のペインに開いたままにして、ちらっと見る使い方を想定しています。
 
 - CPU、メモリ、ストレージ、GPU、AI Agent、Ollamaのロード済みモデルをまとめて表示します。
+- Disk／Network I/O、PSI、CPU温度、CPU周波数なども、取得できる範囲で表示します。
 - 取れなかった値を0や「正常」と見せず、状態と理由を示します。
 - Agentやモデルの停止、設定変更、推論リクエストは行いません。
 - 接続先は、ループバックのOllamaとUnixソケットのDockerだけです。
@@ -68,6 +69,13 @@ aye doctor           取得元ごとの取得可否と理由
 | ストレージ | `/proc/self/mountinfo`、`statvfs` | 2秒 |
 | GPU | `/sys/class/drm` | 2秒 |
 | NPU | `/sys/class/accel`、対応Driverの読み取り専用sysfs | 2秒 |
+| Disk I/O | `/proc/diskstats`、分類は `/sys/class/block` | 2秒 |
+| Network I/O | `/proc/net/dev`、分類は `/sys/class/net` | 2秒(静的な属性は10秒) |
+| PSI | `/proc/pressure/{cpu,memory,io}` | 2秒 |
+| CPU Package温度 | hwmon(`coretemp`、`k10temp`、`zenpower`) | 2秒 |
+| Core温度、その他の温度、Fan | hwmon(下記の対象Driverだけ) | 10秒 |
+| CPU Package電力 | `/sys/class/powercap` のEnergy Counter | 2秒 |
+| CPU周波数 | `/sys/devices/system/cpu/cpufreq` | 2秒(上下限とGovernorは10秒) |
 | Agent | `/proc/<pid>` | 2秒 |
 | コンテナ名 | Dockerの `GET /containers/json` | 10秒 |
 | ロード済みモデル | Ollamaの `GET /api/ps` | 10秒 |
@@ -132,6 +140,36 @@ Agentの検出:
 - GPU全体のIntel使用率は取得しません。DRM fdinfoのEngine値は個別Clientの使用時間で、GPU全体値ではありません。全Processのfdinfo走査や、Runtime PMへの影響を確定できない計測経路は定期実行しません。NPU busy-timeはKernel 7.0のivpu実装でDriver内カウンターを読む方式です。
 - NPU使用率・Resident memoryはIntel `ivpu` の該当sysfs属性があるKernelでのみ取得します。推論負荷を生成していないため、負荷中の値は未検証です。GPU/NPUのRuntime PM状態は観測値として表示します。
 
+## Disk／Network I/O
+
+- 速度は累積カウンターの差分を単調時計の経過時間で割った値です。初回、カウンターが減った場合、6秒を超える欠測(サスペンドを含む)の後、デバイスが作り直された場合(`diskseq`、`ifindex`の変化)は `Pending` にします。
+- Diskのセクタは、デバイスによらず512 byteです(diskstatsの仕様)。単位は `KiB/s`、`MiB/s` などの2進接頭辞です。
+- BUSYは「1件以上のI/Oが処理中だった時間」の割合で、`io_ticks` を使います。並列に処理できるNVMeなどでは、100%でも性能の上限とは限りません。
+- Diskの合計は、**物理Disk全体だけ**を足します。Partition、Device Mapper(LVM、dm-cryptを含む)、RAIDは同じI/Oをもう一度数えることになるため、Loop、RAM、zram、NBD、iSCSIなどとともに合計に含めません。分類できないデバイスがあれば、合計は出さず、デバイス別の表示だけにします。
+- NetworkのRX／TXは、**デバイスを持つ物理Interface**の合計です。インターネット通信量ではありません。仮想Interface(Bridge、veth、VPN、VLAN、Bondなど)の合計は `may overlap` と付けて別に示します。同じ通信を重ねて数えることがあるため、物理の値とは足しません。Loopbackはどちらにも含めません。
+- `/proc/net/dev` に見えても `/sys/class/net` で確かめられないInterface(別のNetwork Namespaceなど)があれば、合計は出しません。
+- ErrorsとDropsは、Interfaceが作られてからの累計(RXとTXの和)です。
+- 読むのはカーネルが持つ統計だけです。Block Device Nodeは開かず、Ping、DNS、HTTP、パケットの取得もしません。
+- 平均レイテンシ、Discard、Flushは表示しません。Process・Agent別のI/Oには対応していません。
+
+## PSI、温度、電力、周波数
+
+- PSIは、Resourceの待ちでタスクが止まっていた時間の割合です。使用率ではありません。`some` は1つ以上のタスクが、`full` はアイドルでない全タスクが止まっていた割合です。システム全体のCPU `full` はカーネルでは定義されないため `N/A` にします。Triggerは設定しません。表示はホスト全体の値で、cgroupごとの値ではありません。
+- CPU Package温度は `Package id N`(AMDは `Tdie`、無ければ `Tctl`)だけを使います。Coreの最高温度で代用しません。ラベルの無いセンサーをCPUとはみなしません。
+- `!` の温度警告は、センサーが公開する `high`(無ければ `critical − 10°C`)以上のときにOverviewだけに出します。
+- CPU Package電力は、RAPLのEnergy Counterの差分から求めた平均です。**CPUが自分で見積もった値で、PC全体の消費電力や電力計の実測値ではありません。** `core`、`uncore`、`dram` はPackageなどの内側なので足しません。`psys` はCPU以外を含むため合計に入れません。
+- `energy_uj` は多くの環境でrootしか読めません。その場合は `permission denied` と表示します。Ayeは権限の変更や `sudo` をしません。
+- CPU周波数は、`cpuinfo_avg_freq`(ハードウェアが測った平均)があればそれを、無ければ `scaling_cur_freq`(Driverによっては要求値)を使います。どちらを使ったかはSystem Infoに示します。P／EコアとPolicyの対応付けはしていません。
+
+### 省電力と安全のために読まないもの
+
+- **NVMeの温度**: 読むたびにドライブへSMARTのGet Log Pageコマンドが送られるため、読みません。SATAの `drivetemp` も同様です。
+- **Wi-Fi(`mt7*`、`iwlwifi*`)の温度**: ファームウェアへの問い合わせになり得るため、読みません。
+- **GPUの温度と電力**: そのGPUがRuntime PMでサスペンドし得ない場合(`power/control` が `on`、または状態が `unsupported`)だけ読みます。
+- **上記以外の未確認のDriver**: 読みません。対象は `coretemp`、`k10temp`、`zenpower`、`acpitz`、`acpi_fan`、`asus`、`it87`、`nct*` と前述のGPU Driverです。
+
+読まなかったセンサーは、System Infoと `aye doctor` に理由を示します。CLI JSON v1には、この節と前節の項目を追加していません。
+
 ## 取得できないもの
 - リモートマウント(NFS、CIFS、SSHFSなど)は、一覧に出しますが容量は取得しません。意図しない外部通信を避けるためです。種類の分からないマウントは一覧に出しません。
 - `fuseblk`(ntfs-3gやexfat-fuseなど)は、一覧に出しますが容量は取得せず、Projectの探索にも使いません。実体が任意のFUSEプログラムで、通信しないことを確かめられないためです。
@@ -158,6 +196,15 @@ Agentの検出:
 ```bash
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
+
+### Phase 2Dの実機確認(2027-01-02)
+
+Intel Core Ultra 7 270K Plus、Linux 7.0.0-34の1台で確認しました。
+
+- 取得できた項目: Disk／Network I/O、PSI、CPU温度、CPU周波数。
+- 取得できなかった項目: Package電力(権限なし)、GPUの温度と電力(i915の内蔵GPUは公開しない)、Fan回転数(`acpi_fan` が値を返さない)。NVMeとWi-Fiの温度は上記の理由で読んでいません。
+- 未検証: 負荷をかけたときの値。USB／SATA Disk、RAID、VPN、AMD／NVIDIAのGPU、RAPLを読める環境は、見本ファイルのテストだけです。
+- 同じPCで変更前と同時に180秒動かした比較(120×40、約880プロセス、28 Agent)では、平均CPUが1コアの0.89%から1.18%へ、平均RSSが6,199 KiBから6,716 KiBへ増えました。
 
 設計は[設計書](docs/superpowers/specs/2026-12-30-aye-tui-mvp-design.md)を参照してください。
 

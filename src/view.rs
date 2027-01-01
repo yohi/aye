@@ -144,6 +144,30 @@ pub fn fmt_bytes(n: u64) -> String {
     format!("{value:.digits$}{}", UNITS[unit])
 }
 
+/// "512B/s", "18.4MiB/s", "124MiB/s"
+pub fn fmt_rate(bytes_per_second: f64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let (mut value, mut unit) = (bytes_per_second.max(0.0), 0);
+    while value.round() >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let digits = usize::from(unit > 0 && value < 99.95);
+    format!("{value:.digits$}{}/s", UNITS[unit])
+}
+
+pub fn fmt_celsius(value: &f64) -> String {
+    format!("{value:.0}°C")
+}
+
+pub fn fmt_watts(value: &f64) -> String {
+    format!("{value:.1}W")
+}
+
+pub fn fmt_ghz(khz: u64) -> String {
+    format!("{:.1} GHz", khz as f64 / 1_000_000.0)
+}
+
 pub fn fmt_duration(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),

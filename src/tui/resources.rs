@@ -1,3 +1,4 @@
+use super::observe;
 use super::widgets::{
     Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, WIDE, bar, field, field_wrapped,
     history_plot, missing, status_style, status_word, table_header, table_row, used_of, worded,
@@ -49,6 +50,7 @@ pub(super) fn system_page(area: Rect, s: &Snapshot) -> Page {
         page.row([1], |[gpu_width]| [gpu(s, gpu_width)]);
     }
     page.row([1], |[width]| [storage(s, width, false)]);
+    observe::system_panels(&mut page, s);
     page
 }
 
@@ -92,6 +94,7 @@ pub(super) fn resources_page(area: Rect, s: &Snapshot, h: &History, boot_ms: u64
         page.row([1], |[w]| [memory_chart(w)]);
     }
 
+    observe::resource_panels(&mut page, s, h, boot_ms, width);
     page.row([1], |[width]| [core_usage(s, width)]);
     let memory = Panel::new("Memory Details", memory_fields(s, true));
     let swap = Panel::new(
@@ -155,6 +158,7 @@ pub(super) fn resources_page(area: Rect, s: &Snapshot, h: &History, boot_ms: u64
         page.row([1], |[w]| [storage(s, w, true)]);
         page.row([1], |[w]| [gpu(s, w)]);
     }
+    observe::device_tables(&mut page, s);
     page
 }
 

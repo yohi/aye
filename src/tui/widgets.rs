@@ -219,7 +219,30 @@ pub(super) fn history_plot(
     rows: u16,
     style: Style,
 ) -> Vec<Line<'static>> {
-    let axis = rows >= 4 && width >= 22;
+    plot(series, boot_ms, width, rows, style, None)
+}
+
+/// Scaled from 0 to the peak of the window, which the legend names.
+pub(super) fn scaled_plot(
+    series: &Series,
+    boot_ms: u64,
+    width: u16,
+    rows: u16,
+    style: Style,
+    format: fn(f64) -> String,
+) -> Vec<Line<'static>> {
+    plot(series, boot_ms, width, rows, style, Some(format))
+}
+
+fn plot(
+    series: &Series,
+    boot_ms: u64,
+    width: u16,
+    rows: u16,
+    style: Style,
+    format: Option<fn(f64) -> String>,
+) -> Vec<Line<'static>> {
+    let axis = format.is_none() && rows >= 4 && width >= 22;
     let plot_width = usize::from(width.saturating_sub(if axis { 5 } else { 0 }));
     let values = series.last(boot_ms, plot_width.min(60));
     let extent = values
@@ -232,6 +255,11 @@ pub(super) fn history_plot(
         .unwrap_or(60)
         .min(values.len());
     let values = &values[values.len() - samples..];
+    let peak = values.iter().flatten().copied().fold(0.0, f64::max);
+    let full = match format {
+        None => 100.0,
+        Some(_) => peak.max(f64::MIN_POSITIVE),
+    };
     let ascii = ascii();
     let charset = if ascii {
         [' ', '.', '.', ':', ':', '*', '*', '#', '#']
@@ -245,7 +273,7 @@ pub(super) fn history_plot(
             .map(|x| {
                 let value = values[x * samples / plot_width];
                 let level = value.map_or(0, |v| {
-                    (v / 100.0 * f64::from(rows * 8))
+                    (v / full * f64::from(rows * 8))
                         .round()
                         .clamp(1.0, f64::from(rows * 8)) as usize
                 });
@@ -277,7 +305,11 @@ pub(super) fn history_plot(
         (m, 0) => format!("{m}m"),
         (m, s) => format!("{m}m{s:02}s"),
     };
-    let legend = if axis {
+    let legend = if let Some(format) = format.filter(|_| values.iter().any(Option::is_some)) {
+        format!("{range} · peak {}", format(peak))
+    } else if format.is_some() {
+        format!("{range} window")
+    } else if axis {
         format!("{range} window → now · 10s avg")
     } else {
         format!("{range} · 10s avg · %")

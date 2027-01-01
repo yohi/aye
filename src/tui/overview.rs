@@ -1,3 +1,4 @@
+use super::observe;
 use super::widgets::{
     Column, DIM, GRAPH, MEMORY_GRAPH, STANDARD, WARN, WIDE, bar, columns, field, history_plot,
     list_row, missing, panel, status_style, status_word, table_header, table_row, used_of, worded,
@@ -34,6 +35,7 @@ struct Dashboard<'a> {
     alert_height: u16,
     pair: bool,
     four_tiles: bool,
+    strip: Vec<Line<'static>>,
 }
 
 impl<'a> Dashboard<'a> {
@@ -66,6 +68,7 @@ impl<'a> Dashboard<'a> {
             alert_height,
             pair: width >= 76,
             four_tiles: width >= STANDARD,
+            strip: observe::summary(s, width),
         }
     }
 
@@ -91,6 +94,7 @@ impl<'a> Dashboard<'a> {
 
     fn height(&self) -> u16 {
         self.tiles_height()
+            + self.strip.len() as u16
             + self.bands(self.summary_height(), self.top_height)
             + self.bands(self.model_height, self.alert_height)
     }
@@ -123,8 +127,9 @@ pub(super) fn draw(
     let board = Dashboard::new(s, area.width);
     let height = board.height();
     let mut buf = Buffer::empty(Rect::new(0, 0, area.width, height));
-    let [tiles, middle, bottom] = Layout::vertical([
+    let [tiles, strip, middle, bottom] = Layout::vertical([
         Constraint::Length(board.tiles_height()),
+        Constraint::Length(board.strip.len() as u16),
         Constraint::Length(board.bands(board.summary_height(), board.top_height)),
         Constraint::Fill(1),
     ])
@@ -139,6 +144,7 @@ pub(super) fn draw(
         [cpu, memory, disk, gpu]
     };
     draw_tiles(&mut buf, tiles, s, h, now);
+    Paragraph::new(board.strip.clone()).render(strip, &mut buf);
 
     let [summary, top] = board.pair(middle, [2, 3], board.summary_height(), board.top_height);
     let summary = panel(
@@ -370,6 +376,7 @@ fn alerts(s: &Snapshot) -> Vec<Line<'static>> {
             style,
         ));
     }
+    lines.extend(observe::temperature_warning(s));
     lines.extend(s.alerts.iter().filter_map(|alert| {
         alert_line(std::slice::from_ref(alert)).map(|text| Line::styled(text, WARN))
     }));

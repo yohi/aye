@@ -42,9 +42,17 @@ impl Series {
     }
 }
 
-/// memoryは使用率(%)
+/// memoryは使用率(%)。ほかは単位のままの値
 #[derive(Clone, Debug, Default)]
 pub struct History {
     pub cpu: Series,
     pub memory: Series,
+    /// bytes/s over physical devices; only complete totals are pushed
+    pub disk_read: Series,
+    pub disk_write: Series,
+    pub net_rx: Series,
+    pub net_tx: Series,
+    /// °C and W
+    pub cpu_temperature: Series,
+    pub package_power: Series,
 }
