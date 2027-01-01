@@ -118,6 +118,28 @@ fn logical_cpu_samples_reset_on_removal_or_decreasing_counters() {
 }
 
 #[test]
+fn logical_cpu_sample_survives_decreasing_iowait_counter() {
+    let f = FakeRoot::new();
+    let mut sampler = CpuSampler::default();
+    f.write(
+        "proc/stat",
+        "cpu 100 0 100 700 100 0 0 0\ncpu0 100 0 100 700 100 0 0 0\n",
+    );
+    let (initial_aggregate, initial_cores) = sampler.sample(&f.roots(), at(0));
+    assert!(initial_aggregate.is_ok());
+    assert!(initial_cores.is_ok());
+
+    f.write(
+        "proc/stat",
+        "cpu 110 0 100 710 95 0 0 0\ncpu0 110 0 100 710 95 0 0 0\n",
+    );
+    let (aggregate, cores) = sampler.sample(&f.roots(), at(2_000));
+
+    assert_eq!(aggregate.unwrap().unwrap(), 50.0);
+    assert_eq!(cores.unwrap()[0].usage.status, Status::Ok);
+}
+
+#[test]
 fn topology_counts_online_siblings_and_packages_without_assuming_smt() {
     let f = FakeRoot::new();
     for (id, siblings, package) in [(0, "0,3", 0), (3, "0,3", 0), (5, "5", 0), (7, "7,9", 1)] {

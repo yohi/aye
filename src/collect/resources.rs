@@ -218,7 +218,11 @@ impl CpuSampler {
 fn delta(before: Counters, after: Counters) -> Option<CpuUsage> {
     let mut diff = [0; 8];
     for (i, count) in diff.iter_mut().enumerate() {
-        *count = after[i].checked_sub(before[i])?;
+        *count = if i == 4 {
+            after[i].saturating_sub(before[i])
+        } else {
+            after[i].checked_sub(before[i])?
+        };
     }
     let [user, nice, system, idle, iowait, irq, softirq, _steal] = diff;
     let total: u64 = diff.into_iter().sum();
