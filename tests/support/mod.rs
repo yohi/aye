@@ -402,6 +402,7 @@ pub fn snapshot() -> Snapshot {
             size_bytes: Observed::ok(1 << 30, "ollama", t),
             vram_bytes: Observed::ok(0, "ollama", t),
             placement: Observed::ok(Placement::Cpu, "ollama", t),
+            expires_at: Observed::unavailable("ollama", reason::NOT_REPORTED),
             activity: Observed::unknown("ollama", reason::NOT_OBSERVABLE),
         }],
         "ollama",

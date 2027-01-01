@@ -10,29 +10,52 @@ use support::*;
 const ALERT: &str = "! opencode 1234567: 100% CPU, cwd deleted";
 
 #[test]
-fn graph_scales_to_two_rows() {
-    let g = graph(&[None, Some(0.0), Some(50.0), Some(100.0)]);
-    assert_eq!(g, ["   █", " ▁██"]);
+fn overview_dashboard_groups_panels_by_purpose() {
+    let s = snapshot();
+    for (width, height) in [(120, 40), (160, 50)] {
+        let text = show(&App::default(), &s, width, height);
+        let rows = text.lines().collect::<Vec<_>>();
+        let row = |title: &str| {
+            rows.iter()
+                .position(|line| line.contains(title))
+                .unwrap_or_else(|| panic!("missing {title}\n{text}"))
+        };
+        assert_eq!(row("CPU (host)"), row("Storage (root)"), "{text}");
+        assert_eq!(row("AI Agents"), row("Top Agents (by CPU)"), "{text}");
+        assert_eq!(row("Loaded LLMs"), row("Alerts"), "{text}");
+        assert!(row("CPU (host)") < row("AI Agents") && row("AI Agents") < row("Alerts"));
+    }
 }
 
 #[test]
-fn overview_narrow_44x19() {
-    let l = lines(&screen(&App::default(), &snapshot(), 44, 19));
-    assert!(l[0].starts_with("Aye  Overview") && l[0].ends_with("12:40:05"));
-    assert!(l[18].starts_with(ALERT));
+fn graph_scales_to_two_rows() {
+    let g = graph(&[None, Some(0.0), Some(50.0), Some(100.0)]);
+    let expected = if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+        ["...#", ".###"]
+    } else {
+        ["   █", " ▁██"]
+    };
+    assert_eq!(g, expected);
+}
+
+#[test]
+fn overview_narrow_stacks_agent_and_llm_sections() {
+    let l = lines(&screen(&App::default(), &snapshot(), 44, 35));
+    assert!(l[0].starts_with("Aye  Overview") && l[0].contains("12:40:05"));
+    assert!(l.last().unwrap().starts_with(ALERT));
     let t = l.join("\n");
     for want in [
-        "CPU 12%",
-        "MEM 35/60G",
+        "CPU (host)",
+        "12%",
+        "35/60G",
         "41%",
         "Intel (i915)",
-        "usage Unsupported",
-        "AGENTS 30",
+        "Usage Unsupported",
+        "AI Agents 30",
         "(deleted)",
         "my-app",
-        "2 agents",
-        "+26 more",
-        "LLMS 1",
+        "3 of 29 shown",
+        "Loaded LLMs (1)",
         "activity Unknown",
     ] {
         assert!(t.contains(want), "{want}\n{t}");
@@ -40,17 +63,55 @@ fn overview_narrow_44x19() {
 }
 
 #[test]
-fn overview_wide_100x12() {
-    let l = lines(&screen(&App::default(), &snapshot(), 100, 12));
+fn overview_wide_short_keeps_metrics_and_warning_visible() {
+    let l = lines(&screen(&App::default(), &snapshot(), 100, 13));
+    assert!(l.iter().any(|l| {
+        ["CPU", "Memory", "Storage", "GPU"]
+            .iter()
+            .all(|t| l.contains(t))
+    }));
     assert!(
         l.iter()
-            .any(|l| ["CPU", "MEM", "DISK", "GPU"].iter().all(|t| l.contains(t)))
+            .any(|l| l.contains("AI Agents 30") && l.contains("Top Agents"))
     );
-    assert!(
-        l.iter()
-            .any(|l| l.contains("AGENTS 30") && l.contains("LLMS 1"))
-    );
-    assert!(l[11].starts_with(ALERT));
+    assert!(l.last().unwrap().starts_with(ALERT));
+}
+
+#[test]
+fn overview_labels_cpu_storage_and_agent_breakdown() {
+    let t = show(&App::default(), &snapshot(), 120, 40);
+    for want in [
+        "CPU (host)",
+        "12%",
+        "59G free",
+        "opencode 29",
+        "claude 1",
+        "CPU/1C",
+        "RSS~",
+    ] {
+        assert!(t.contains(want), "{want}\n{t}");
+    }
+}
+
+#[test]
+fn overview_preserves_agent_cpu_above_one_hundred_percent() {
+    let mut s = snapshot();
+    s.agents.value.as_mut().unwrap().agents[0].cpu_percent = Observed::ok(101.0, "proc", at(0));
+    let t = show(&App::default(), &s, 120, 40);
+    assert!(t.contains("101%"), "{t}");
+}
+
+#[test]
+fn overview_handles_acceptance_sizes_and_tiny_terminal() {
+    let s = snapshot();
+    for (width, height) in [(80, 24), (120, 40), (160, 50)] {
+        let t = show(&App::default(), &s, width, height);
+        assert!(t.contains("Aye"), "{width}x{height}\n{t}");
+        assert!(t.contains("AI Agents"), "{width}x{height}\n{t}");
+        assert!(t.contains("Loaded LLMs"), "{width}x{height}\n{t}");
+    }
+    assert!(show(&App::default(), &s, 24, 6).contains("Aye"));
+    assert!(show(&App::default(), &s, 23, 5).starts_with("Terminal too small"));
 }
 
 #[test]
@@ -59,18 +120,18 @@ fn missing_values_are_named_not_zero() {
     s.cpu_percent = Observed::pending("proc");
     s.ollama = Observed::unavailable("ollama", reason::REFUSED);
     s.agents.value.as_mut().unwrap().unreadable = 1;
-    let t = show(&App::default(), &s, 60, 24);
+    let t = show(&App::default(), &s, 60, 35);
     for want in [
-        "CPU Pending",
+        "Pending",
         "Unavailable: connection refused",
-        "AGENTS 30+ partial",
+        "AI Agents 30+ partial",
     ] {
         assert!(t.contains(want), "{want}\n{t}");
     }
     s.agents = Observed::unavailable("proc", reason::PERMISSION);
-    let t = show(&App::default(), &s.aged(at(0), 2_000, 10_000), 60, 24);
+    let t = show(&App::default(), &s.aged(at(0), 2_000, 10_000), 60, 35);
     assert!(
-        t.contains("Unavailable: permission denied") && !t.contains("AGENTS 0"),
+        t.contains("Unavailable: permission denied") && !t.contains("AI Agents 0"),
         "{t}"
     );
     let t = show(
@@ -79,14 +140,14 @@ fn missing_values_are_named_not_zero() {
         60,
         24,
     );
-    assert!(t.contains("CPU 12% Stale"), "{t}");
+    assert!(t.contains("12% Stale"), "{t}");
 }
 
 #[test]
 fn short_terminal_scrolls_but_keeps_the_alert() {
     let (mut app, s) = (App::default(), snapshot());
     let before = lines(&screen(&app, &s, 44, 10));
-    assert!(before.join("\n").contains("CPU 12%") && !before.join("\n").contains("(deleted)"));
+    assert!(before.join("\n").contains("12%") && !before.join("\n").contains("(deleted)"));
     press(&mut app, &s, &[Down]);
     let after = lines(&screen(&app, &s, 44, 10));
     assert!(after.join("\n").contains("(deleted)"));
@@ -96,13 +157,13 @@ fn short_terminal_scrolls_but_keeps_the_alert() {
 #[test]
 fn columns_drop_when_narrow_and_no_size_panics() {
     let (app, s) = (App::default(), snapshot());
-    let (w44, w40, w30) = (
-        show(&app, &s, 44, 19),
-        show(&app, &s, 40, 19),
-        show(&app, &s, 30, 19),
+    let (w44, w38, w30) = (
+        show(&app, &s, 44, 35),
+        show(&app, &s, 38, 35),
+        show(&app, &s, 30, 35),
     );
     assert!(w44.contains("my-app") && w44.contains("229M"));
-    assert!(!w40.contains("my-app") && w40.contains("229M"));
+    assert!(!w38.contains("my-app") && w38.contains("229M"));
     assert!(!w30.contains("229M") && w30.contains("claude"));
     assert!(show(&app, &s, 23, 19).contains("Terminal too small"));
     assert!(show(&app, &s, 44, 5).contains("Terminal too small"));
@@ -128,16 +189,23 @@ fn hostile_names_do_not_break_columns() {
         .unwrap()
         .values_mut()
         .for_each(|v| *v = "全角の\nとても長いコンテナ名".into());
-    let b = screen(&App::default(), &s, 44, 19);
-    for y in 10..=13 {
+    let b = screen(&App::default(), &s, 44, 35);
+    let rendered = lines(&b);
+    let heading = rendered
+        .iter()
+        .position(|line| line.contains("Top Agents"))
+        .unwrap() as u16;
+    for y in (heading + 2)..=(heading + 4) {
         assert_eq!(
             (b[(0, y)].symbol(), b[(43, y)].symbol()),
             ("│", "│"),
             "{}",
-            lines(&b).join("\n")
+            rendered.join("\n")
         );
     }
-    assert!(!lines(&b).concat().chars().any(char::is_control));
+    assert!(!rendered.concat().chars().any(char::is_control));
+    assert!(rendered[usize::from(heading + 2)].contains("100%"));
+    assert!(rendered[usize::from(heading + 4)].contains("230M"));
 }
 
 #[test]
@@ -179,7 +247,11 @@ fn hidden_agents_and_models_can_be_selected() {
     assert!(!show(&app, &s, 44, 19).contains("│>"));
     press(&mut app, &s, &[Down; 29]);
     let t = show(&app, &s, 44, 19);
-    assert!(t.contains(">opencode") && t.contains("p26"), "{t}");
+    assert!(
+        t.lines()
+            .any(|row| row.contains('>') && row.contains("opencode") && row.contains("p26")),
+        "{t}"
+    );
     press(&mut app, &s, &[Down; 5]);
     assert_eq!(app.selected, Some(29));
     let t = show(&app, &s, 44, 10);
@@ -225,14 +297,14 @@ fn overview_without_rows_scrolls_by_line() {
         assert!(!show(&app, &s, 44, h).contains("connection refused"));
         press(&mut app, &s, &[Down]);
         let first = lines(&screen(&app, &s, 44, h));
-        assert!(!first[1].contains("CPU 12%"), "{}", first.join("\n"));
+        assert!(!first[2].contains("CPU 12%"), "{}", first.join("\n"));
         press(&mut app, &s, &[Down; 30]);
         let end = lines(&screen(&app, &s, 44, h));
         assert!(end.join("\n").contains("connection refused"));
         assert!(end[usize::from(h) - 1].starts_with(ALERT));
         // 末尾を超えて送った後の↑も、すぐに効く
         press(&mut app, &s, &[Up]);
-        assert_ne!(lines(&screen(&app, &s, 44, h))[1], end[1]);
+        assert_ne!(lines(&screen(&app, &s, 44, h))[2], end[2]);
         // 行が現れても、送った位置をその行の選択とはみなさない
         app.clamp(&snapshot());
         assert_eq!(app.selected, None);
@@ -255,6 +327,10 @@ fn last_agent_row_stays_visible_on_a_very_short_terminal() {
         let mut app = App::default();
         press(&mut app, &s, &[Down; 29]);
         let t = show(&app, &s, 44, h);
-        assert!(t.contains(">opencode"), "{h}\n{t}");
+        assert!(
+            t.lines()
+                .any(|row| row.contains('>') && row.contains("opencode")),
+            "{h}\n{t}"
+        );
     }
 }

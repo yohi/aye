@@ -1,14 +1,57 @@
 use super::{
-    overview,
-    screens::{self, Entry},
+    agents::{self, Entry},
+    body_height, overview, resources,
 };
 use crate::{
     collect::agents::Agent,
     store::Snapshot,
     view::{Row, agent_rows},
 };
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    layout::Rect,
+};
 use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentView {
+    #[default]
+    Agent,
+    Process,
+    Project,
+    Container,
+}
+
+impl AgentView {
+    fn next(self) -> Self {
+        match self {
+            Self::Agent => Self::Process,
+            Self::Process => Self::Project,
+            Self::Project => Self::Container,
+            Self::Container => Self::Agent,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentSort {
+    #[default]
+    Cpu,
+    Memory,
+    Name,
+    Project,
+}
+
+impl AgentSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Cpu => Self::Memory,
+            Self::Memory => Self::Name,
+            Self::Name => Self::Project,
+            Self::Project => Self::Cpu,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Screen {
@@ -61,6 +104,12 @@ pub struct App {
     pub terminal_height: u16,
     /// 端末の幅。Overviewの高さを求めるために使う。0は不明で、縦積みとみなす
     pub terminal_width: u16,
+    /// Agent画面の見せ方と並び順
+    pub agent_view: AgentView,
+    pub agent_sort: AgentSort,
+    /// Agent一覧の文字列フィルター
+    pub filter: String,
+    pub filtering: bool,
 }
 
 impl App {
@@ -69,10 +118,50 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
+        if self.filtering {
+            match key.code {
+                KeyCode::Enter => self.filtering = false,
+                KeyCode::Esc => {
+                    self.filter.clear();
+                    self.filtering = false;
+                }
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter.push(c);
+                }
+                _ => {}
+            }
+            self.clamp(s);
+            return Action::None;
+        }
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Action::Quit;
+            KeyCode::Char('h') | KeyCode::Left => self.step(SCREENS.len() - 1),
+            KeyCode::Char('l') | KeyCode::Right => self.step(1),
+            KeyCode::Char('j') => {
+                self.clamp(s);
+                let first = usize::from(self.scrolls_lines(s));
+                self.select(s, Some(self.selected.map_or(first, |i| i + 1)));
+            }
+            KeyCode::Char('k') => {
+                self.clamp(s);
+                self.select(s, self.selected.map(|i| i.saturating_sub(1)));
+            }
+            KeyCode::Char('v') if self.screen == Screen::Agents => {
+                self.agent_view = self.agent_view.next();
+                self.deselect();
+            }
+            KeyCode::Char('s') if self.screen == Screen::Agents => {
+                self.agent_sort = self.agent_sort.next();
+                self.clamp(s);
+            }
+            KeyCode::Char('/') if self.screen == Screen::Agents => {
+                self.filtering = true;
             }
             KeyCode::Char(c @ '1'..='5') => self.go(SCREENS[c as usize - '1' as usize]),
             KeyCode::Tab => self.step(1),
@@ -99,7 +188,7 @@ impl App {
     pub fn clamp(&mut self, s: &Snapshot) {
         if self
             .detail
-            .is_some_and(|key| screens::find_agent(s, key).is_none())
+            .is_some_and(|key| agents::find_agent(s, key).is_none())
         {
             self.detail = None;
             self.deselect();
@@ -133,8 +222,7 @@ impl App {
     /// 範囲内に収め、行を選ぶ画面ではその行が指すものを覚える
     fn select(&mut self, s: &Snapshot, index: Option<usize>) {
         if self.scrolls_lines(s) {
-            let last = self.tops(s) - 1;
-            self.selected = index.map(|i| i.min(last));
+            self.selected = index.map(|i| i.min(self.last_top(s)));
             return;
         }
         let mut rows = self.rows(s);
@@ -202,33 +290,43 @@ impl App {
         let models = models.map(|m| Target::Model(m.name.clone()));
         match self.screen {
             Screen::Overview => agent_rows(s).iter().map(top).chain(models).collect(),
-            Screen::Agents => screens::entries(s, &self.expanded)
-                .iter()
-                .map(|entry| match entry {
-                    Entry::Top(row) => top(row),
-                    Entry::Child(a) => agent(a),
-                })
-                .collect(),
+            Screen::Agents => agents::entries(
+                s,
+                &self.expanded,
+                self.agent_view,
+                self.agent_sort,
+                &self.filter,
+            )
+            .iter()
+            .map(|entry| match entry {
+                Entry::Top(row) => top(row),
+                Entry::Child(a) => agent(a),
+            })
+            .collect(),
             Screen::Llms => models.collect(),
             Screen::System | Screen::Resources => Vec::new(),
         }
     }
 
-    /// 行で送る画面で、先頭行に指定できる位置の数。最後の1画面分より先へは送らない
-    fn tops(&self, s: &Snapshot) -> usize {
-        let detail = self.detail.and_then(|key| screens::find_agent(s, key));
+    /// 最後の1画面分より先へは送らない
+    fn last_top(&self, s: &Snapshot) -> usize {
+        let detail = self.detail.and_then(|key| agents::find_agent(s, key));
+        let height = body_height(
+            self.terminal_width,
+            self.terminal_height,
+            self.screen,
+            !s.alerts.is_empty(),
+        );
+        let area = Rect::new(0, 0, self.terminal_width, height);
         let lines = match (detail, self.screen) {
-            (Some(agent), _) => screens::detail_lines(s, agent, 0).len(),
-            (None, Screen::System) => screens::system_lines(s, 0).len(),
+            (Some(agent), _) => agents::detail_page(area, s, agent).height(),
+            (None, Screen::System) => resources::system_page(area, s).height(),
             (None, Screen::Resources) => {
-                screens::resource_lines(s, &Default::default(), 0, 0).len()
+                resources::resources_page(area, s, &Default::default(), 0).height()
             }
             (None, Screen::Overview) => overview::content_height(s, self.terminal_width),
             (None, Screen::Agents | Screen::Llms) => 0,
         };
-        // 見出しの1行と、警告があればその1行を除く
-        let other = 1 + u16::from(!s.alerts.is_empty());
-        let body = usize::from(self.terminal_height.saturating_sub(other)).max(1);
-        lines.saturating_sub(body) + 1
+        lines.saturating_sub(usize::from(height).max(1))
     }
 }

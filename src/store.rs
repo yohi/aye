@@ -107,6 +107,7 @@ impl Snapshot {
                     mark_stale(&mut m.size_bytes, why);
                     mark_stale(&mut m.vram_bytes, why);
                     mark_stale(&mut m.placement, why);
+                    mark_stale(&mut m.expires_at, why);
                     mark_stale(&mut m.activity, why);
                 }
             }),
