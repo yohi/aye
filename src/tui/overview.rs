@@ -1,13 +1,16 @@
-use super::widgets::{DIM, GRAPH, bar, boxed, graph, missing, status_word, worded};
+use super::widgets::{
+    Column, DIM, GRAPH, MEMORY_GRAPH, STANDARD, WARN, WIDE, bar, columns, field, history_plot,
+    list_row, missing, panel, status_style, status_word, table_header, table_row, used_of, worded,
+};
 use crate::{
     clock::Stamp,
-    collect::{ollama::LoadedModel, storage::DiskUsage},
-    history::{History, Series},
+    collect::{agents::AgentKind, ollama::LoadedModel, storage::DiskUsage},
+    history::History,
     model::{Observed, Status, reason},
     store::Snapshot,
     view::{
-        Row, agent_count, agent_rows, clean, fit_head, fit_tail, fmt_bytes, no_agents_message,
-        percent, project_name, short,
+        Row, agent_count, agent_rows, alert_line, fit_head, fmt_bytes, no_agents_message, percent,
+        project_name, short,
     },
 };
 use ratatui::{
@@ -18,61 +21,97 @@ use ratatui::{
     text::Line,
     widgets::{Paragraph, Widget, Wrap},
 };
-use std::rc::Rc;
 use unicode_width::UnicodeWidthStr;
 
-/// これ以上の幅では、タイルを横一列、AGENTSとLLMSを横並びにする
-const WIDE: u16 = 90;
-const TILE_HEIGHT: u16 = 4;
-const AGENTS_PERCENT: u16 = 58;
-/// 高さが足りなくても、AGENTSに確保する行数
-const MIN_AGENT_LINES: usize = 4;
-/// 枠の上下
-const BORDERS: u16 = 2;
-
-const NAME_WIDTH: usize = 12;
-const WIDE_NAME_WIDTH: usize = 24;
-pub(super) const CPU_WIDTH: usize = 5;
-pub(super) const RSS_WIDTH: usize = 7;
-pub(super) const GAP: &str = "  ";
-pub(super) const PROJECT_FROM: u16 = 44;
-pub(super) const RSS_FROM: u16 = 32;
-
-struct Heights {
-    tiles: u16,
-    models: u16,
-    lists: u16,
+struct Dashboard<'a> {
+    rows: Vec<Row<'a>>,
+    models: &'a [LoadedModel],
+    summary: Vec<Line<'static>>,
+    alerts: Vec<Line<'static>>,
+    tile_height: u16,
+    top_height: u16,
+    model_height: u16,
+    alert_height: u16,
+    pair: bool,
+    four_tiles: bool,
 }
 
-fn heights(wide: bool, agents: usize, models: usize) -> Heights {
-    // 1行も無ければ、説明を出す
-    let agents = match agents {
-        0 => MIN_AGENT_LINES as u16,
-        n => n.min(MIN_AGENT_LINES) as u16,
-    } + BORDERS;
-    let models = u16::try_from(models.max(1))
-        .unwrap_or(u16::MAX)
-        .saturating_add(BORDERS);
-    let (tiles, lists) = if wide {
-        (TILE_HEIGHT, agents.max(models))
-    } else {
-        (TILE_HEIGHT * 2, agents.saturating_add(models))
-    };
-    Heights {
-        tiles,
-        models,
-        lists,
+impl<'a> Dashboard<'a> {
+    fn new(s: &'a Snapshot, width: u16) -> Self {
+        let rows = agent_rows(s);
+        let models = s.ollama.value.as_deref().unwrap_or_default();
+        let summary = agent_summary(s);
+        let alerts = alerts(s);
+        let (tile_height, limit) = match width {
+            WIDE.. => (11, 12),
+            STANDARD.. => (8, 8),
+            _ => (5, 3),
+        };
+        let top_height = 3 + visible_lines(rows.len(), limit);
+        let model_height = 2 + visible_lines(models.len(), if width >= STANDARD { 6 } else { 3 });
+        let cap = if width >= STANDARD { 5 } else { 2 };
+        let alert_height = 2 + if (76..STANDARD).contains(&width) && alerts.len() == 1 {
+            2
+        } else {
+            visible_lines(alerts.len(), cap)
+        };
+        Self {
+            rows,
+            models,
+            summary,
+            alerts,
+            tile_height,
+            top_height,
+            model_height,
+            alert_height,
+            pair: width >= 76,
+            four_tiles: width >= STANDARD,
+        }
+    }
+
+    fn tiles_height(&self) -> u16 {
+        if self.four_tiles {
+            self.tile_height
+        } else {
+            self.tile_height * 2
+        }
+    }
+
+    fn summary_height(&self) -> u16 {
+        self.summary.len().max(1) as u16 + 2
+    }
+
+    fn bands(&self, first: u16, second: u16) -> u16 {
+        if self.pair {
+            first.max(second)
+        } else {
+            first + second
+        }
+    }
+
+    fn height(&self) -> u16 {
+        self.tiles_height()
+            + self.bands(self.summary_height(), self.top_height)
+            + self.bands(self.model_height, self.alert_height)
+    }
+
+    fn pair(&self, area: Rect, weights: [u16; 2], first: u16, second: u16) -> [Rect; 2] {
+        if self.pair {
+            columns(area, weights)
+        } else {
+            Layout::vertical([Constraint::Length(first), Constraint::Length(second)]).areas(area)
+        }
     }
 }
 
-/// 全体を見せるのに要る行数
-pub(super) fn content_height(s: &Snapshot, width: u16) -> usize {
-    let models = s.ollama.value.as_ref().map_or(0, Vec::len);
-    let heights = heights(width >= WIDE, agent_rows(s).len(), models);
-    usize::from(heights.tiles.saturating_add(heights.lists))
+fn visible_lines(count: usize, limit: usize) -> u16 {
+    (count.max(1).min(limit) + usize::from(count > limit)) as u16
 }
 
-/// selectedは選択行の位置。行が1つも無ければ、先頭に見せる行の位置
+pub(super) fn content_height(s: &Snapshot, width: u16) -> usize {
+    usize::from(Dashboard::new(s, width).height())
+}
+
 pub(super) fn draw(
     f: &mut Frame,
     area: Rect,
@@ -81,131 +120,172 @@ pub(super) fn draw(
     selected: Option<usize>,
     now: Stamp,
 ) {
-    let wide = area.width >= WIDE;
-    let agents = agent_lines(s, area.width);
-    let models = s.ollama.value.as_deref().unwrap_or_default();
-    let Heights {
-        tiles: tiles_height,
-        models: models_height,
-        lists: lists_height,
-    } = heights(wide, agents.len(), models.len());
-    // 収まらない分も含めて仮想バッファに描き、見える範囲だけを写す
-    let height = tiles_height.saturating_add(lists_height).max(area.height);
-    let mut body = Buffer::empty(Rect::new(0, 0, area.width, height));
-    let [tiles, lists] =
-        Layout::vertical([Constraint::Length(tiles_height), Constraint::Fill(1)]).areas(body.area);
-    draw_tiles(&mut body, tile_areas(tiles, wide), s, h, now);
-
-    let [agents_area, models_area] = if wide {
-        Layout::horizontal([Constraint::Percentage(AGENTS_PERCENT), Constraint::Fill(1)])
-            .areas(lists)
+    let board = Dashboard::new(s, area.width);
+    let height = board.height();
+    let mut buf = Buffer::empty(Rect::new(0, 0, area.width, height));
+    let [tiles, middle, bottom] = Layout::vertical([
+        Constraint::Length(board.tiles_height()),
+        Constraint::Length(board.bands(board.summary_height(), board.top_height)),
+        Constraint::Fill(1),
+    ])
+    .areas(buf.area);
+    let tiles = if board.four_tiles {
+        columns(tiles, [1; 4])
     } else {
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(models_height)]).areas(lists)
+        let [first, second] =
+            Layout::vertical([Constraint::Length(board.tile_height); 2]).areas(tiles);
+        let [cpu, memory] = columns(first, [1, 1]);
+        let [disk, gpu] = columns(second, [1, 1]);
+        [cpu, memory, disk, gpu]
     };
-    let selected_model = selected.and_then(|i| i.checked_sub(agents.len()));
-    let selected_y = draw_agents(&mut body, agents_area, s, &agents, selected).or(draw_models(
-        &mut body,
-        models_area,
-        s,
-        models,
-        selected_model,
-    ));
+    draw_tiles(&mut buf, tiles, s, h, now);
 
-    let hidden = height - area.height;
-    let rows = agents.len() + models.len();
+    let [summary, top] = board.pair(middle, [2, 3], board.summary_height(), board.top_height);
+    let summary = panel(
+        &mut buf,
+        summary,
+        &format!("AI Agents {}", worded(&s.agents, agent_count)),
+    );
+    Paragraph::new(board.summary.clone())
+        .wrap(Wrap { trim: true })
+        .render(summary, &mut buf);
+    let selected_agent = selected.filter(|&i| i < board.rows.len());
+    let agent_y = draw_top_agents(&mut buf, top, s, &board.rows, selected_agent);
+
+    let [models, warnings] = board.pair(bottom, [1, 1], board.model_height, board.alert_height);
+    let selected_model = selected.and_then(|i| i.checked_sub(board.rows.len()));
+    let model_y = draw_models(&mut buf, models, s, board.models, selected_model);
+    let alerts = panel(
+        &mut buf,
+        warnings,
+        &format!("Alerts ({})", board.alerts.len()),
+    );
+    let shown = usize::from(alerts.height);
+    let mut messages = board.alerts;
+    if messages.is_empty() {
+        messages.push(Line::styled(
+            if s.agents.status == Status::Ok
+                && s.agents
+                    .value
+                    .as_ref()
+                    .is_some_and(|list| list.is_complete())
+            {
+                "No active alerts"
+            } else {
+                "No alerts from available data"
+            },
+            DIM,
+        ));
+    }
+    if messages.len() > shown && shown > 0 {
+        let hidden = messages.len() + 1 - shown;
+        messages.truncate(shown - 1);
+        messages.push(Line::styled(format!("+{hidden} more"), WARN));
+    }
+    if messages.len() == 1 && shown >= 2 {
+        Paragraph::new(messages)
+            .wrap(Wrap { trim: true })
+            .render(alerts, &mut buf);
+    } else {
+        Paragraph::new(messages).render(alerts, &mut buf);
+    }
+
+    let hidden = height.saturating_sub(area.height);
+    let selected_y = agent_y.or(model_y);
+    let count = board.rows.len() + board.models.len();
     let offset = match (selected, selected_y) {
-        (Some(top), _) if rows == 0 => u16::try_from(top).map_or(hidden, |top| top.min(hidden)),
-        // 最後の行を選んだら末尾まで見せる。その下に選べる行が無く、ほかに見る方法が無いため。
-        // ただし選択行は隠さない。横並びではモデルの行がAGENTSの末尾より上にある
-        (Some(i), Some(y)) if i + 1 >= rows => hidden.min(y),
-        // 選択行と、その次の行までを見せる
+        (Some(top), _) if count == 0 => top.min(usize::from(hidden)) as u16,
+        // Show the bottom band when the last selection and the bottom both fit.
+        (Some(i), Some(y)) if i + 1 == count => hidden.min(y),
         (_, Some(y)) => (y + 2).saturating_sub(area.height).min(hidden),
         _ => 0,
     };
-    for y in 0..area.height {
+    for y in 0..area.height.min(height.saturating_sub(offset)) {
         for x in 0..area.width {
-            f.buffer_mut()[(area.x + x, area.y + y)] = body[(x, offset + y)].clone();
+            f.buffer_mut()[(area.x + x, area.y + y)] = buf[(x, offset + y)].clone();
         }
     }
 }
 
-fn tile_areas(area: Rect, wide: bool) -> Vec<Rect> {
-    let split = |area: Rect, n: usize| -> Rc<[Rect]> {
-        Layout::horizontal(vec![Constraint::Fill(1); n]).split(area)
-    };
-    if wide {
-        return split(area, 4).to_vec();
+fn draw_tiles(
+    buf: &mut Buffer,
+    [cpu, memory, disk, gpu]: [Rect; 4],
+    s: &Snapshot,
+    h: &History,
+    now: Stamp,
+) {
+    let cpu = panel(buf, cpu, "CPU (host)");
+    let memory = panel(buf, memory, "Memory");
+    for (area, value, status, series, style) in [
+        (
+            cpu,
+            worded(&s.cpu_percent, percent),
+            s.cpu_percent.status,
+            &h.cpu,
+            GRAPH,
+        ),
+        (
+            memory,
+            worded(&s.memory, |m| used_of(m.used, m.total)),
+            s.memory.status,
+            &h.memory,
+            MEMORY_GRAPH,
+        ),
+    ] {
+        let mut lines = vec![Line::styled(
+            value,
+            status_style(status).add_modifier(Modifier::BOLD),
+        )];
+        lines.extend(history_plot(
+            series,
+            now.boot_ms,
+            area.width,
+            area.height.saturating_sub(2),
+            style,
+        ));
+        Paragraph::new(lines).render(area, buf);
     }
-    let rows: [Rect; 2] = Layout::vertical([Constraint::Length(TILE_HEIGHT); 2]).areas(area);
-    rows.iter()
-        .flat_map(|row| split(*row, 2).to_vec())
-        .collect()
-}
 
-fn draw_tiles(buf: &mut Buffer, areas: Vec<Rect>, s: &Snapshot, h: &History, now: Stamp) {
-    let tile =
-        |buf: &mut Buffer, i: usize, title: &str, lines: &dyn Fn(usize) -> [Line<'static>; 2]| {
-            let block = boxed(title, areas[i].width);
-            let inner = block.inner(areas[i]);
-            block.render(areas[i], buf);
-            Paragraph::new(lines(usize::from(inner.width)).to_vec()).render(inner, buf);
-        };
-    let history = |series: &Series, width: usize| {
-        graph(&series.last(now.boot_ms, width)).map(|row| Line::styled(row, GRAPH))
-    };
-
-    let title = format!("CPU {}", worded(&s.cpu_percent, percent));
-    tile(buf, 0, &title, &|w| history(&h.cpu, w));
-
-    let title = format!("MEM {}", worded(&s.memory, |m| used_of(m.used, m.total)));
-    tile(buf, 1, &title, &|w| history(&h.memory, w));
-
-    let disk = root_usage(s);
-    tile(buf, 2, &titled("DISK", &disk), &|w| match &disk.value {
+    let root = root_usage(s);
+    let disk = panel(buf, disk, "Storage (root)");
+    let disk_lines = match &root.value {
         Some(usage) => {
-            let (bar, style) = bar(usage.percent, w);
-            [Line::raw(percent(&usage.percent)), Line::styled(bar, style)]
+            let (track, style) = bar(usage.percent, usize::from(disk.width).min(24));
+            vec![
+                Line::styled(
+                    worded(&root, |u| percent(&u.percent)),
+                    style.add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(track, style),
+                Line::raw(format!(
+                    "{} free",
+                    fmt_bytes(usage.total.saturating_sub(usage.used))
+                )),
+            ]
         }
-        None => reason_lines(&disk, w),
-    });
+        None => vec![Line::styled(missing(&root), status_style(root.status))],
+    };
+    Paragraph::new(disk_lines)
+        .wrap(Wrap { trim: true })
+        .render(disk, buf);
 
     let gpus = s.gpus.value.as_deref().unwrap_or_default();
-    let label = match gpus.len() {
-        0 | 1 => "GPU".to_string(),
-        n => format!("GPU 1 of {n}"),
+    let label = if gpus.len() > 1 {
+        format!("GPU (1 of {})", gpus.len())
+    } else {
+        "GPU".to_string()
     };
-    tile(buf, 3, &titled(&label, &s.gpus), &|w| match gpus.first() {
-        Some(gpu) => [
-            Line::raw(fit_head(&gpu.name, w)),
-            Line::styled(
-                fit_head(&format!("usage {}", worded(&gpu.usage_percent, percent)), w),
-                DIM,
-            ),
+    let gpu = panel(buf, gpu, &label);
+    let gpu_lines = match gpus.first() {
+        Some(device) => vec![
+            field("Usage", worded(&device.usage_percent, percent)),
+            Line::raw(fit_head(&device.name, usize::from(gpu.width))),
         ],
-        None => reason_lines(&s.gpus, w),
-    });
-}
-
-/// 値が中に出るタイルの見出し。Ok以外なら状態も添える
-pub(super) fn titled<T>(name: &str, o: &Observed<T>) -> String {
-    match o.status {
-        Status::Ok => name.to_string(),
-        _ => format!("{name} {}", status_word(o.status)),
-    }
-}
-
-fn reason_lines<T>(o: &Observed<T>, width: usize) -> [Line<'static>; 2] {
-    [
-        Line::styled(fit_head(o.reason.unwrap_or_default(), width), DIM),
-        Line::default(),
-    ]
-}
-
-/// "35/60G"。単位が同じなら1つにまとめる
-pub(super) fn used_of(used: u64, total: u64) -> String {
-    let (used, total) = (fmt_bytes(used), fmt_bytes(total));
-    let unit = total.trim_start_matches(|c: char| !c.is_alphabetic());
-    format!("{}/{total}", used.strip_suffix(unit).unwrap_or(&used))
+        None => vec![Line::styled(missing(&s.gpus), status_style(s.gpus.status))],
+    };
+    Paragraph::new(gpu_lines)
+        .wrap(Wrap { trim: true })
+        .render(gpu, buf);
 }
 
 fn root_usage(s: &Snapshot) -> Observed<DiskUsage> {
@@ -226,121 +306,142 @@ fn root_usage(s: &Snapshot) -> Observed<DiskUsage> {
     }
 }
 
-/// widthは画面全体の幅。狭いほど列を省く
-fn agent_lines(s: &Snapshot, width: u16) -> Vec<String> {
-    agent_rows(s)
-        .iter()
-        .map(|row| {
-            let (name, cpu, rss, project) = row_cells(row, name_width(width));
-            let mut cells = vec![name, right(&short(cpu, percent), CPU_WIDTH)];
-            if width >= RSS_FROM {
-                cells.push(right(&short(rss, |n| fmt_bytes(*n)), RSS_WIDTH));
-            }
-            if width >= PROJECT_FROM {
-                cells.push(project);
-            }
-            cells.join(GAP)
+fn agent_summary(s: &Snapshot) -> Vec<Line<'static>> {
+    let Some(list) = &s.agents.value else {
+        return vec![Line::styled(
+            missing(&s.agents),
+            status_style(s.agents.status),
+        )];
+    };
+    if let Some(message) = no_agents_message(list) {
+        return vec![Line::styled(message, DIM)];
+    }
+    [
+        AgentKind::Opencode,
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Antigravity,
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        let count = list.agents.iter().filter(|a| a.kind == kind).count();
+        (count > 0).then(|| {
+            let observed = if list.is_complete() { "" } else { "+ obs." };
+            field(kind.name(), format!("{count}{observed}"))
         })
-        .collect()
+    })
+    .collect()
 }
 
-pub(super) fn name_width(width: u16) -> usize {
-    if width >= WIDE {
-        WIDE_NAME_WIDTH
-    } else {
-        NAME_WIDTH
+fn alerts(s: &Snapshot) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let root = root_usage(s);
+    if let (Status::Ok, Some(usage)) = (root.status, root.value)
+        && usage.percent >= super::widgets::DISK_WARN_PERCENT
+    {
+        let (_, style) = bar(usage.percent, 0);
+        lines.push(Line::styled(
+            format!(
+                "! Root storage {:.0}% (warn ≥80%, high ≥90%)",
+                usage.percent
+            ),
+            style,
+        ));
     }
+    lines.extend(s.alerts.iter().filter_map(|alert| {
+        alert_line(std::slice::from_ref(alert)).map(|text| Line::styled(text, WARN))
+    }));
+    lines
 }
 
-/// 名前(幅を揃える)、CPU、RSS、PROJECT
-pub(super) fn row_cells<'r>(
-    row: &'r Row,
-    name_width: usize,
-) -> (String, &'r Observed<f64>, &'r Observed<u64>, String) {
-    match row {
-        Row::Agent(a) => (
-            fit_head(a.kind.name(), name_width),
-            &a.cpu_percent,
-            &a.rss_bytes,
-            short(&a.project, project_name),
-        ),
-        Row::Container {
-            label,
-            agents,
-            cpu,
-            rss,
-            ..
-        } => {
-            let plural = if agents.len() == 1 { "" } else { "s" };
-            (
-                fit_tail(label, name_width),
-                cpu,
-                rss,
-                format!("{} agent{plural}", agents.len()),
-            )
-        }
-    }
-}
-
-pub(super) fn right(s: &str, width: usize) -> String {
-    format!("{s:>width$}")
-}
-
-/// 選択行があれば、そのy座標を返す
-fn draw_agents(
+fn draw_top_agents(
     buf: &mut Buffer,
     area: Rect,
     s: &Snapshot,
-    rows: &[String],
+    rows: &[Row<'_>],
     selected: Option<usize>,
 ) -> Option<u16> {
-    let title = match &s.agents.value {
-        Some(_) => format!("AGENTS {}", worded(&s.agents, agent_count)),
-        None => "AGENTS".to_string(),
-    };
-    let block = boxed(&title, area.width);
-    let inner = block.inner(area);
-    block.render(area, buf);
+    let inner = panel(buf, area, "Top Agents (by CPU)");
     if rows.is_empty() {
-        let message = s.agents.value.as_ref().and_then(no_agents_message);
-        Paragraph::new(message.unwrap_or_else(|| missing(&s.agents)))
-            .style(DIM)
+        let status = s
+            .agents
+            .value
+            .as_ref()
+            .and_then(no_agents_message)
+            .unwrap_or_else(|| missing(&s.agents));
+        Paragraph::new(status)
             .wrap(Wrap { trim: true })
+            .style(DIM)
             .render(inner, buf);
         return None;
     }
-    let selected = selected.filter(|i| *i < rows.len());
-    let height = usize::from(inner.height);
-    let shown = if rows.len() <= height {
-        rows.len()
+    let width = usize::from(inner.width);
+    let rss = if width >= 30 { 5 } else { 0 };
+    let rank = if width >= 34 { 2 } else { 0 };
+    let name = if width >= 42 { 14 } else { 11 };
+    let project = if width >= 36 {
+        width.saturating_sub(name + rss + rank + 6 + 4)
     } else {
-        height.saturating_sub(1)
+        0
     };
-    // 隠れた行を選んだら、その行が見えるまで一覧をずらす
-    let start = selected.map_or(0, |i| (i + 1).saturating_sub(shown));
-    let mut selected_y = None;
-    for ((i, row), y) in rows
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(shown)
-        .zip(inner.y..)
-    {
-        let picked = selected == Some(i);
-        draw_row(buf, inner, y, row, picked);
-        if picked {
-            selected_y = Some(y);
-        }
-    }
-    if shown < rows.len() {
-        let more = format!("+{} more", rows.len() - shown);
-        let last = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
-        Line::styled(more, DIM).render(last, buf);
-    }
-    selected_y
+    let cols = [
+        Column::number("#", rank),
+        Column::text("AGENT", name),
+        Column::text("PROJECT", project),
+        Column::number("CPU/1C", 6),
+        Column::number("RSS~", rss),
+    ];
+    table_header(&cols).render(Rect::new(inner.x, inner.y, inner.width, 1), buf);
+    let list = Rect::new(
+        inner.x,
+        inner.y + 1,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    draw_list(buf, list, rows.len(), selected, |i| {
+        let (name, project, cpu, rss) = match &rows[i] {
+            Row::Agent(a) => (
+                a.kind.name(),
+                short(&a.project, project_name),
+                &a.cpu_percent,
+                &a.rss_bytes,
+            ),
+            Row::Container {
+                label,
+                agents,
+                cpu,
+                rss,
+                ..
+            } => (
+                label.as_str(),
+                format!("{} in Docker", agents.len()),
+                cpu,
+                rss,
+            ),
+        };
+        let cells = [
+            format!("{}", i + 1),
+            name.to_string(),
+            project,
+            short(cpu, percent),
+            short(rss, |n| fmt_bytes(*n)),
+        ];
+        table_row(
+            &cols,
+            cells
+                .iter()
+                .zip([
+                    DIM,
+                    Style::default(),
+                    Style::default(),
+                    status_style(cpu.status),
+                    status_style(rss.status),
+                ])
+                .map(|(s, style)| (s.as_str(), style)),
+        )
+    })
 }
 
-/// 選択行があれば、そのy座標を返す
 fn draw_models(
     buf: &mut Buffer,
     area: Rect,
@@ -348,62 +449,66 @@ fn draw_models(
     models: &[LoadedModel],
     selected: Option<usize>,
 ) -> Option<u16> {
-    let title = match &s.ollama.value {
-        Some(_) => format!("LLMS {}", worded(&s.ollama, |m| m.len().to_string())),
-        None => "LLMS".to_string(),
-    };
-    let block = boxed(&title, area.width);
-    let inner = block.inner(area);
-    block.render(area, buf);
+    let count = worded(&s.ollama, |m| m.len().to_string());
+    let inner = panel(buf, area, &format!("Loaded LLMs ({count})"));
     if models.is_empty() {
-        let message = match &s.ollama.value {
-            Some(_) => "No models loaded".to_string(),
-            None => missing(&s.ollama),
+        let message = if s.ollama.value.is_some() {
+            "No models loaded".to_string()
+        } else {
+            missing(&s.ollama)
         };
-        Paragraph::new(message).style(DIM).render(inner, buf);
+        Paragraph::new(message)
+            .style(DIM)
+            .wrap(Wrap { trim: true })
+            .render(inner, buf);
         return None;
     }
+    draw_list(buf, inner, models.len(), selected, |i| {
+        let model = &models[i];
+        let loaded = if s.ollama.status == Status::Stale {
+            "loaded~"
+        } else {
+            "loaded"
+        };
+        let full = format!(
+            " {loaded} · activity {}",
+            status_word(model.activity.status)
+        );
+        let suffix = if full.width() + 8 <= usize::from(inner.width) {
+            full
+        } else {
+            format!(" {loaded}")
+        };
+        let name = fit_head(
+            &model.name,
+            usize::from(inner.width).saturating_sub(suffix.width()),
+        );
+        Line::raw(format!("{}{suffix}", name.trim_end()))
+    })
+}
+
+fn draw_list(
+    buf: &mut Buffer,
+    area: Rect,
+    count: usize,
+    selected: Option<usize>,
+    row: impl Fn(usize) -> Line<'static>,
+) -> Option<u16> {
+    let capacity = usize::from(area.height);
+    let has_more = count > capacity && capacity > 1;
+    let shown = capacity - usize::from(has_more);
+    let first = selected.map_or(0, |i| (i + 1).saturating_sub(shown));
     let mut selected_y = None;
-    for ((i, model), y) in models.iter().enumerate().zip(inner.y..inner.bottom()) {
-        let picked = selected == Some(i);
-        let line = model_line(model, s.ollama.status, usize::from(inner.width));
-        draw_row(buf, inner, y, &line, picked);
+    for (index, y) in (first..count).take(shown).zip(area.y..) {
+        let picked = selected == Some(index);
+        list_row(buf, area, y, row(index), picked);
         if picked {
             selected_y = Some(y);
         }
     }
+    if has_more {
+        let marker = Line::styled(format!("{} of {count} shown", shown), DIM);
+        marker.render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buf);
+    }
     selected_y
-}
-
-pub(super) fn model_line(m: &LoadedModel, outer: Status, width: usize) -> String {
-    /// 名前にこれだけ残せなければ、activityを省く
-    const MIN_NAME: usize = 8;
-    let loaded = if outer == Status::Stale {
-        " loaded~"
-    } else {
-        " loaded"
-    };
-    let activity = format!("{loaded}  activity {}", worded(&m.activity, |a| clean(a)));
-    let suffix = if activity.width() + MIN_NAME <= width {
-        activity
-    } else {
-        loaded.to_string()
-    };
-    let room = width.saturating_sub(suffix.width());
-    let name = clean(&m.name);
-    if name.width() <= room {
-        name + &suffix
-    } else {
-        fit_head(&name, room) + &suffix
-    }
-}
-
-/// 色だけに頼らず、選択行には左の余白に印も付ける
-pub(super) fn draw_row(buf: &mut Buffer, inner: Rect, y: u16, text: &str, selected: bool) {
-    let row = Rect::new(inner.x, y, inner.width, 1);
-    Line::raw(fit_head(text, usize::from(inner.width))).render(row, buf);
-    if selected {
-        buf.set_string(inner.x - 1, y, ">", Style::new());
-        buf.set_style(row, Style::new().add_modifier(Modifier::REVERSED));
-    }
 }

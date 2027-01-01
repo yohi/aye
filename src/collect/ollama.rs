@@ -7,6 +7,7 @@ use crate::{
     clock::Stamp,
     model::{Failure, Observed, reason},
 };
+use chrono::{DateTime, Datelike, FixedOffset};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -28,6 +29,9 @@ pub struct LoadedModel {
     pub size_bytes: Observed<u64>,
     pub vram_bytes: Observed<u64>,
     pub placement: Observed<Placement>,
+    /// TUI-only metadata from /api/ps. Keep the v1 CLI JSON shape.
+    #[serde(skip)]
+    pub expires_at: Observed<DateTime<FixedOffset>>,
     /// 常にUnknown
     pub activity: Observed<String>,
 }
@@ -62,6 +66,8 @@ struct PsModel {
     size: Option<u64>,
     size_vram: Option<u64>,
     context_length: Option<u64>,
+    // A malformed optional timestamp must not invalidate the loaded model list.
+    expires_at: Option<serde_json::Value>,
     details: Option<PsDetails>,
 }
 
@@ -87,6 +93,19 @@ impl PsModel {
             size_bytes: reported(self.size, now),
             vram_bytes: reported(self.size_vram, now),
             placement: reported(placement, now),
+            expires_at: self.expires_at.as_ref().map_or_else(
+                || reported(None, now),
+                |value| {
+                    let Some(date) = value
+                        .as_str()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    else {
+                        return Observed::unavailable(SOURCE, reason::INVALID);
+                    };
+                    // Ollama may return Go's zero time before an expiry is scheduled.
+                    reported((date.year() > 1).then_some(date), now)
+                },
+            ),
             activity: Observed::unknown(SOURCE, reason::NOT_OBSERVABLE),
         }
     }

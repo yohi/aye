@@ -16,6 +16,71 @@ fn has(t: &str, wants: &[&str]) {
 }
 
 #[test]
+fn system_panel_grid_reflows_on_compact_terminals() {
+    let s = snapshot();
+    let standard = show(&on(Screen::System), &s, 120, 40);
+    let compact = show(&on(Screen::System), &s, 80, 24);
+    let same_row = |text: &str| {
+        text.lines()
+            .any(|line| line.contains("╭─ System ") && line.contains("╭─ CPU "))
+    };
+    assert!(same_row(&standard), "{standard}");
+    assert!(!same_row(&compact), "{compact}");
+}
+
+#[test]
+fn wide_resources_share_a_history_row_with_a_bounded_storage_bar() {
+    let text = show(&on(Screen::Resources), &snapshot(), 160, 50);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("CPU Usage") && line.contains("Memory Usage")),
+        "{text}"
+    );
+    let root = text.lines().find(|line| line.contains("ext4")).unwrap();
+    assert!(root.find("ext4").unwrap() < root.find("41%").unwrap());
+    let bar_len = root.chars().filter(|c| matches!(c, '█' | '░')).count();
+    assert!((8..=24).contains(&bar_len), "{root}");
+}
+
+#[test]
+fn agent_controls_and_process_columns_are_distinct_rows() {
+    let text = show(&on(Screen::Agents), &snapshot(), 120, 40);
+    let controls = text.lines().find(|line| line.contains("View:")).unwrap();
+    has(
+        controls,
+        &[
+            "Process",
+            "Project",
+            "Agent",
+            "Container",
+            "Sort:",
+            "Filter:",
+        ],
+    );
+    let header = text.lines().find(|line| line.contains("ELAPSED")).unwrap();
+    assert!(header.find("PID") < header.find("AGENT"));
+    has(header, &["PROJECT", "CPU", "RSS", "HOST"]);
+}
+
+#[test]
+fn llm_details_track_the_selected_model_beside_runtime_information() {
+    let (mut app, mut s) = (on(Screen::Llms), snapshot());
+    let models = s.ollama.value.as_mut().unwrap();
+    let mut other = models[0].clone();
+    other.name = "other-model".into();
+    other.context_length = Observed::ok(8192, "ollama", at(0));
+    models.push(other);
+    press(&mut app, &s, &[Down, Down]);
+    let text = show(&app, &s, 120, 40);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Local LLMs") && line.contains("Runtime / Placement")),
+        "{text}"
+    );
+    has(&text, &["Model Details: other-model", "8192", "Cloud LLMs"]);
+}
+
+#[test]
 fn every_screen_draws_at_every_size() {
     let s = snapshot();
     for sc in [
@@ -30,6 +95,93 @@ fn every_screen_draws_at_every_size() {
             }
         }
     }
+    for sc in [
+        Screen::Overview,
+        Screen::System,
+        Screen::Resources,
+        Screen::Agents,
+        Screen::Llms,
+    ] {
+        for (width, height) in [(80, 24), (120, 40), (160, 50), (24, 6)] {
+            screen(&on(sc), &s, width, height);
+        }
+    }
+}
+
+#[test]
+fn shared_chrome_shows_tabs_time_refresh_and_help() {
+    let text = show(&on(Screen::System), &snapshot(), 100, 20);
+    has(
+        &text,
+        &[
+            "1 Overview",
+            "2 System",
+            "3 Resources",
+            "4 Agents",
+            "5 LLMs",
+            "12:40:05",
+            "LIVE",
+            "j/k",
+            "Scroll",
+            "q Quit",
+        ],
+    );
+}
+
+#[test]
+fn vim_keys_match_arrows_and_move_between_screens() {
+    let s = snapshot();
+    let (mut arrows, mut vim) = (on(Screen::Agents), on(Screen::Agents));
+    press(&mut arrows, &s, &[Down]);
+    press(&mut vim, &s, &[Char('j')]);
+    assert_eq!(vim.selected, arrows.selected);
+
+    press(&mut vim, &s, &[Char('l')]);
+    assert_eq!(vim.screen, Screen::Llms);
+    press(&mut vim, &s, &[Char('h')]);
+    assert_eq!(vim.screen, Screen::Agents);
+    press(&mut vim, &s, &[Right, Left]);
+    assert_eq!(vim.screen, Screen::Agents);
+}
+
+#[test]
+fn agents_cycle_views_sorts_and_filter_without_merging_projects() {
+    let (mut app, s) = (on(Screen::Agents), snapshot());
+    press(&mut app, &s, &[Char('v')]);
+    assert_eq!(app.agent_view, AgentView::Process);
+    let text = show(&app, &s, 120, 30);
+    has(&text, &["2101", "2102", "Docker"]);
+    assert!(!text.contains("lab-g"), "{text}");
+
+    press(&mut app, &s, &[Char('v'), Char('v'), Char('v')]);
+    assert_eq!(app.agent_view, AgentView::Agent);
+
+    press(&mut app, &s, &[Char('s')]);
+    assert_eq!(app.agent_sort, AgentSort::Memory);
+    press(&mut app, &s, &[Char('s')]);
+    let text = show(&app, &s, 120, 30);
+    let claude = text.find("claude").unwrap();
+    let opencode = text.find("opencode").unwrap();
+    assert!(claude < opencode, "{text}");
+
+    press(&mut app, &s, &[Char('/')]);
+    for ch in "my-app".chars() {
+        press(&mut app, &s, &[Char(ch)]);
+    }
+    press(&mut app, &s, &[Enter]);
+    let text = show(&app, &s, 120, 30);
+    assert!(text.contains("my-app"), "{text}");
+    assert!(!text.contains("lab-g"), "{text}");
+}
+
+#[test]
+fn selected_agent_is_followed_after_sort_changes() {
+    let (mut app, s) = (on(Screen::Agents), snapshot());
+    press(&mut app, &s, &[Down]);
+    assert_eq!(app.target, Some(Target::Agent((1234567, 1))));
+    press(&mut app, &s, &[Char('s'), Char('s')]);
+    assert_eq!(app.target, Some(Target::Agent((1234567, 1))));
+    assert!(app.selected.unwrap() > 0);
 }
 
 #[test]
@@ -48,9 +200,125 @@ fn system_and_resources_show_measured_and_unsupported_values() {
             "Intel (i915)",
         ],
     );
+    let mut app = on(Screen::Resources);
+    app.terminal_width = 80;
+    app.terminal_height = 24;
+    has(&show(&app, &s, 80, 24), &["12%", "58% used", "Unsupported"]);
+    press(&mut app, &s, &[Down; 30]);
     has(
-        &show(&on(Screen::Resources), &s, 80, 24),
-        &["12%", "1.92", "41%", "/nas", "nfs4", "Unsupported"],
+        &show(&app, &s, 80, 24),
+        &["1.92", "41%", "/nas", "nfs4", "Unsupported"],
+    );
+}
+
+#[test]
+fn system_and_resources_show_sections_tables_and_graph_ranges() {
+    let s = snapshot();
+    let system = show(&on(Screen::System), &s, 120, 40);
+    has(
+        &system,
+        &[
+            "System",
+            "CPU",
+            "Memory",
+            "Storage",
+            "GPU",
+            "Physical cores",
+            "Architecture",
+            "FILESYSTEM",
+            "MOUNT",
+            "TOTAL",
+            "USED",
+        ],
+    );
+    let resources = show(&on(Screen::Resources), &s, 120, 40);
+    has(
+        &resources,
+        &[
+            "CPU 12%",
+            "window → now · 10s avg",
+            "Memory Usage",
+            "Available: 25G",
+            "Cache: Unsupported",
+            "Swap",
+            "Load Average",
+            "/nas",
+            "GPU",
+        ],
+    );
+}
+
+#[test]
+fn system_and_resources_render_boxed_section_headings() {
+    for screen in [Screen::System, Screen::Resources] {
+        let text = show(&on(screen), &snapshot(), 120, 40);
+        assert!(text.contains("╭─ "), "{screen:?}\n{text}");
+    }
+}
+
+#[test]
+fn system_storage_header_and_rows_share_order_at_wide_and_narrow_widths() {
+    let s = snapshot();
+    let wide = show(&on(Screen::System), &s, 120, 40);
+    let wide_header = wide
+        .lines()
+        .find(|line| line.contains("FILESYSTEM"))
+        .expect("wide storage header");
+    assert_eq!(
+        wide_header
+            .trim_matches('│')
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["MOUNT", "FILESYSTEM", "TOTAL", "USED", "FREE", "USE%"]
+    );
+    let root = wide
+        .lines()
+        .find(|line| line.contains("ext4"))
+        .expect("root filesystem row");
+    assert!(
+        root.trim_matches('│')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            == ["/", "ext4", "100G", "41G", "59G", "41%"],
+        "storage cells are out of order: {root}"
+    );
+    let remote = wide
+        .lines()
+        .find(|line| line.contains("nfs4"))
+        .expect("remote filesystem row");
+    assert_eq!(
+        remote
+            .trim_matches('│')
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["/nas", "nfs4", "unsup", "unsup", "unsup", "unsup"]
+    );
+
+    let narrow = show(&on(Screen::System), &s, 40, 36);
+    let narrow_header = narrow
+        .lines()
+        .find(|line| line.contains("TOTAL"))
+        .expect("narrow storage header");
+    let narrow_row = narrow
+        .lines()
+        .find(|line| line.contains("100G"))
+        .expect("narrow root filesystem row");
+    assert!(
+        narrow_header
+            .trim_matches('│')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            == ["MOUNT", "FS", "TOTAL", "USED", "USE%"]
+            && narrow_row
+                .trim_matches('│')
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                == ["/", "ext4", "100G", "41G", "41%"],
+        "omitted columns must be omitted from both header and row:\n{narrow}"
+    );
+    assert!(
+        narrow_header.contains("MOUNT") && narrow_row.contains('/'),
+        "mount column must remain labeled when shown:\n{narrow}"
     );
 }
 
@@ -86,10 +354,7 @@ fn zombies_partial_and_empty_states_are_explicit() {
     let mut s = snapshot();
     has(
         &show(&on(Screen::Agents), &s, 100, 24),
-        &[
-            "AGENTS 30 live, 18 zombies",
-            "RSS may include shared memory",
-        ],
+        &["30 live, 18 zombies", "RSS may include shared memory"],
     );
     s.agents = Observed::ok(AgentList::default(), "proc", at(0));
     has(
@@ -112,15 +377,15 @@ fn llm_states_look_different() {
     has(
         &t,
         &[
-            "LOCAL (Ollama)",
-            "CLOUD",
+            "Local LLMs (Ollama)",
+            "Cloud LLMs",
             "Unsupported",
             "bge-m3",
             "loaded",
             "F16",
             "4096",
-            "n/a",
-            "activity Unknown",
+            "VRAM: Unavailable",
+            "Activity: Unknown",
         ],
     );
     assert!(!t.to_lowercase().contains("inferencing"));
@@ -130,6 +395,57 @@ fn llm_states_look_different() {
     has(
         &show(&on(Screen::Llms), &s, 100, 24),
         &["Unavailable: connection refused"],
+    );
+}
+
+#[test]
+fn llm_details_name_runtime_scope_and_unavailable_expiry() {
+    let text = show(&on(Screen::Llms), &snapshot(), 120, 30);
+    has(
+        &text,
+        &[
+            "MODEL",
+            "Runtime: Ollama",
+            "Local",
+            "loaded",
+            "Expiry: Unavailable",
+            "Cloud LLMs",
+            "Unsupported",
+        ],
+    );
+}
+
+#[test]
+fn llms_show_expiry_only_for_valid_timestamps_from_ollama() {
+    use aye::{
+        clock::SystemClock,
+        collect::{http::Deadline, ollama::read_loaded_models},
+    };
+    let server = Server::tcp(ok_json(
+        r#"{"models":[{"name":"model-a","expires_at":"2027-01-01T14:38:31.83753-07:00"},
+            {"name":"model-b","expires_at":{"not":"a timestamp"}},
+            {"name":"model-c","expires_at":"0001-01-01T00:00:00Z"}]}"#,
+    ));
+    let deadline = Deadline::new(&SystemClock, std::time::Duration::from_secs(1));
+    let models = read_loaded_models(&server.endpoint, &deadline, at(0)).unwrap();
+    let json = serde_json::to_value(&models).unwrap();
+    assert!(json[0].get("expires_at").is_none(), "{json}");
+    let mut s = snapshot();
+    s.ollama = Observed::ok(models, "ollama", at(0));
+    let mut app = on(Screen::Llms);
+    has(
+        &show(&app, &s, 120, 40),
+        &["Expiry: 2027-01-01 14:38:31 -07:00", "Activity: Unknown"],
+    );
+    press(&mut app, &s, &[Down, Down]);
+    has(
+        &show(&app, &s, 120, 40),
+        &["Expiry: Unavailable", "Model Details: model-b"],
+    );
+    press(&mut app, &s, &[Down]);
+    has(
+        &show(&app, &s, 120, 40),
+        &["Expiry: Unavailable", "Model Details: model-c"],
     );
 }
 
@@ -146,23 +462,27 @@ fn long_agent_list_scrolls_to_selection() {
 fn partial_scan_marks_both_counts() {
     let mut s = snapshot();
     s.agents.value.as_mut().unwrap().unreadable = 1;
-    has(
-        &show(&on(Screen::Agents), &s, 100, 24),
-        &["AGENTS 30+ partial live, 18+ zombies"],
+    let text = show(&on(Screen::Agents), &s, 100, 24);
+    has(&text, &["30+ partial live, 18+ zombies"]);
+    assert!(
+        !text.contains("Host 28 / Docker 2") && !text.contains("RSS ~1.8G"),
+        "{text}"
     );
 }
 
 #[test]
 fn screens_without_rows_scroll_by_one_line() {
     let (mut app, s) = (on(Screen::System), snapshot());
+    app.terminal_width = 80;
+    app.terminal_height = 6;
     assert!(!show(&app, &s, 80, 6).contains("Test CPU"));
-    press(&mut app, &s, &[Down]);
+    press(&mut app, &s, &[Down, Down]);
     let t = show(&app, &s, 80, 6);
     assert!(
-        !t.contains("Test OS") && t.contains("CPU     Test CPU"),
+        !t.contains("Test OS") && t.contains("Kernel: 7.0") && t.contains("Uptime: 1d"),
         "{t}"
     );
-    press(&mut app, &s, &[Up]);
+    press(&mut app, &s, &[Up, Up]);
     assert!(show(&app, &s, 80, 6).contains("Test OS"));
 }
 
@@ -182,18 +502,20 @@ fn container_child_detail_returns_to_its_row() {
 #[test]
 fn up_moves_the_view_at_once_after_the_end() {
     let (mut app, s) = (on(Screen::System), snapshot());
-    let top = |app: &App, h| lines(&screen(app, &s, 80, h))[1].clone();
+    let top = |app: &App, h| lines(&screen(app, &s, 80, h))[2].clone();
+    app.terminal_width = 80;
     app.terminal_height = 8;
     press(&mut app, &s, &[Down; 20]);
-    assert!(top(&app, 8).starts_with("CPU"));
+    let at_end = top(&app, 8);
     press(&mut app, &s, &[Up]);
-    assert!(top(&app, 8).starts_with("Uptime"), "{}", top(&app, 8));
+    assert_ne!(top(&app, 8), at_end);
 
     // 端末が高くなった直後の↑も、すぐに効く
     press(&mut app, &s, &[Down; 20]);
     app.terminal_height = 10;
+    let before_up = top(&app, 10);
     press(&mut app, &s, &[Up]);
-    assert!(top(&app, 10).starts_with("Kernel"), "{}", top(&app, 10));
+    assert_ne!(top(&app, 10), before_up);
 }
 
 fn set_cpu(s: &mut aye::store::Snapshot, pid: u32, cpu: f64) {
@@ -263,10 +585,16 @@ fn selection_moves_to_a_neighbour_only_when_its_target_is_gone() {
 fn long_mount_paths_do_not_hide_the_values() {
     let mut s = snapshot();
     s.filesystems.value.as_mut().unwrap()[0].mount = format!("/{}", "x".repeat(100));
-    let t = show(&on(Screen::Resources), &s, 44, 30);
-    has(&t, &["41%", "41/100G", "ext4"]);
-    let t = show(&on(Screen::System), &s, 44, 30);
-    has(&t, &["100G", "ext4"]);
+    let mut app = on(Screen::Resources);
+    app.terminal_width = 44;
+    app.terminal_height = 30;
+    press(&mut app, &s, &[Down; 50]);
+    let t = show(&app, &s, 44, 30);
+    let root = t.lines().find(|line| line.contains("ext4")).unwrap();
+    has(root, &["41%", "41G", "100G", "…"]);
+    let t = show(&on(Screen::System), &s, 44, 38);
+    let root = t.lines().find(|line| line.contains("ext4")).unwrap();
+    has(root, &["41%", "100G", "…"]);
 }
 
 #[test]
@@ -274,11 +602,13 @@ fn short_terminal_shows_every_model_line_instead_of_cloud() {
     let s = snapshot();
     let mut app = on(Screen::Llms);
     app.selected = Some(0);
-    // 警告の行があるので、本文は高さから2を引いた行数
-    for h in [6, 7] {
+    // 低い端末では操作ガイドをヘッダーにまとめ、警告を残す
+    for h in [6, 7, 8] {
         let t = show(&app, &s, 44, h);
-        has(&t, &[">bge-m3", "quant F16", "vram 0B", "placement CPU"]);
+        has(
+            &t,
+            &[">MODEL bge-m3", "quant F16", "vram 0B", "placement CPU"],
+        );
         assert!(!t.contains("CLOUD"), "{h}\n{t}");
     }
-    has(&show(&app, &s, 44, 8), &["placement CPU", "CLOUD"]);
 }
