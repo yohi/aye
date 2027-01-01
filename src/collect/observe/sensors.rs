@@ -129,6 +129,9 @@ struct TempChannel {
 }
 
 struct Chip {
+    /// The numbered entry under class/hwmon; the number can be reused
+    entry: PathBuf,
+    /// What the entry resolved to at discovery. Every read goes through it.
     dir: PathBuf,
     driver: String,
     device: String,
@@ -163,7 +166,9 @@ impl SensorSampler {
     ) -> Result<Thermal, Failure> {
         let sysfs = Sysfs { mounts, probe };
         let missing = Failure::Unsupported(reason::NOT_REPORTED);
-        if due(self.discovered_at, now) {
+        // Cached classes and file lists hold only for the device they came from.
+        let replaced = self.chips.iter().any(|c| !unchanged(sysfs, c));
+        if replaced || due(self.discovered_at, now) {
             match discover(sysfs, &r.sys.join("class/hwmon")) {
                 Ok(chips) => self.chips = chips,
                 Err(Failure::Definite(reason::NOT_FOUND)) => return Err(missing),
@@ -205,7 +210,10 @@ impl SensorSampler {
 fn discover(sysfs: Sysfs<'_>, class: &Path) -> Result<Vec<Chip>, Failure> {
     let mut chips = Vec::new();
     for entry in sysfs.list(class, MAX_CHIPS)? {
-        let dir = class.join(entry);
+        let entry = class.join(entry);
+        let Ok(dir) = sysfs.resolve(&entry) else {
+            continue;
+        };
         let Ok(driver) = sysfs.text(&dir.join("name")) else {
             continue;
         };
@@ -220,6 +228,7 @@ fn discover(sysfs: Sysfs<'_>, class: &Path) -> Result<Vec<Chip>, Failure> {
             _ => sysfs.list(&dir, MAX_FILES).unwrap_or_default(),
         };
         let mut chip = Chip {
+            entry,
             dir,
             driver,
             device,
@@ -243,6 +252,15 @@ fn discover(sysfs: Sysfs<'_>, class: &Path) -> Result<Vec<Chip>, Failure> {
         chips.push(chip);
     }
     Ok(chips)
+}
+
+/// The same device under the same driver. Skipped chips are never read.
+fn unchanged(sysfs: Sysfs<'_>, chip: &Chip) -> bool {
+    matches!(chip.class, Class::Skip(_))
+        || (sysfs.resolve(&chip.entry).is_ok_and(|dir| dir == chip.dir)
+            && sysfs
+                .text(&chip.dir.join("name"))
+                .is_ok_and(|name| name == chip.driver))
 }
 
 /// Reading can only resume or hold a device that is allowed to suspend.

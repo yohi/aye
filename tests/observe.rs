@@ -867,3 +867,123 @@ fn held_slow_readings_stay_with_their_own_channel() {
     let fans: Vec<_> = second.fans.iter().map(|t| t.rpm.value).collect();
     assert_eq!(fans, [Some(700), Some(900)]);
 }
+
+// ---- A hwmon number that now names another device ----
+
+/// Samples `old` as hwmon0, then lets the injected probe resolve the same
+/// number to `new` before the next sample.
+fn swap_hwmon0(old: &str, old_control: &str, new: &str, new_control: &str) -> (Thermal, Thermal) {
+    let f = FakeRoot::new();
+    let add = |n: u32, driver: &str, device: &str, control: &str, milli: &str, micro: &str| {
+        let files = [
+            ("temp1_input", milli),
+            ("temp1_label", "Package id 0"),
+            ("temp2_input", milli),
+            ("power1_average", micro),
+        ];
+        hwmon(&f, n, driver, device, &files);
+        f.write(&format!("sys/devices/{device}/power/control"), control);
+    };
+    add(0, old, "platform/old", old_control, "40000", "35000000");
+    add(1, new, "platform/new", new_control, "77000", "77000000");
+    let link = f.path("sys/class/hwmon/hwmon0");
+    let other = f.path("sys/class/hwmon/hwmon1");
+    let target = f.path("sys/devices/platform/new/hwmon/hwmon1");
+    let swapped = std::cell::Cell::new(false);
+    let probe = |p: &std::path::Path| {
+        if swapped.get() && p == link {
+            return Ok(Some(target.clone()));
+        }
+        // the new device is visible only under the reused number
+        if p == other {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        probe_link(p)
+    };
+    let mut s = SensorSampler::default();
+    let mut sample = |ms| s.sample(&f.roots(), &mounts(&f), &probe, at(ms)).unwrap();
+    let before = sample(1_000);
+    swapped.set(true);
+    (before, sample(3_000))
+}
+
+fn readings(t: &Thermal) -> Vec<f64> {
+    let temps = t.temps.iter().filter_map(|s| s.celsius.value);
+    let power = t.gpu_power.iter().filter_map(|p| p.watts.value);
+    temps.chain(power).collect()
+}
+
+#[test]
+fn a_reused_hwmon_number_does_not_inherit_permission_to_read() {
+    for (old, old_control) in [("coretemp", "auto"), ("amdgpu", "on")] {
+        let (before, after) = swap_hwmon0(old, old_control, "nvme", "on");
+        assert!(readings(&before).contains(&40.0), "{old}: {before:?}");
+        // neither the new device's values nor the old device's held ones
+        assert_eq!(readings(&after), Vec::<f64>::new(), "{old}");
+        assert_eq!(after.skipped[0].driver, "nvme", "{old}");
+        assert_eq!(after.skipped[0].reason, reason::POWER_SAVING, "{old}");
+    }
+}
+
+#[test]
+fn a_replacement_gpu_is_judged_by_its_own_power_control() {
+    let (_, suspendable) = swap_hwmon0("amdgpu", "on", "amdgpu", "auto");
+    assert_eq!(readings(&suspendable), Vec::<f64>::new());
+    assert_eq!(suspendable.skipped[0].reason, reason::POWER_SAVING);
+    let (_, always_on) = swap_hwmon0("amdgpu", "on", "amdgpu", "on");
+    assert_eq!(readings(&always_on), [77.0, 77.0, 77.0]);
+    assert_eq!(always_on.temps[0].device, "new");
+}
+
+#[test]
+fn a_driver_change_on_the_same_path_is_noticed() {
+    let f = FakeRoot::new();
+    let files = [("temp1_input", "40000"), ("temp1_label", "Package id 0")];
+    hwmon(&f, 0, "coretemp", "platform/dev", &files);
+    let mut s = SensorSampler::default();
+    sample_sensors(&f, &mut s, 1_000);
+    f.write("sys/devices/platform/dev/hwmon/hwmon0/name", "nvme\n");
+    let t = sample_sensors(&f, &mut s, 3_000);
+    assert!(t.temps.is_empty(), "{t:?}");
+    assert_eq!(t.skipped[0].reason, reason::POWER_SAVING);
+}
+
+// ---- A power zone that cannot be identified ----
+
+/// package-0 and one more zone, sampled twice; `break_name` damages the latter
+fn total_with(zone_id: &str, name: &str, break_name: impl Fn(&FakeRoot, &str)) -> Observed<f64> {
+    let f = FakeRoot::new();
+    let mut s = PowerSampler::default();
+    zone(&f, "intel-rapl:0", "package-0", 1_000_000);
+    zone(&f, zone_id, name, 1_000_000);
+    break_name(&f, &format!("sys/devices/virtual/powercap/{zone_id}/name"));
+    sample_power(&f, &mut s, 1_000);
+    f.write(
+        "sys/devices/virtual/powercap/intel-rapl:0/energy_uj",
+        "21000000\n",
+    );
+    package_power(&sample_power(&f, &mut s, 3_000))
+}
+
+#[test]
+fn an_unidentified_package_leaves_no_complete_total() {
+    let denied = total_with("intel-rapl:1", "package-1", |f, name| f.deny(name));
+    assert_eq!(
+        (denied.status, denied.value, denied.reason),
+        (Status::Unavailable, None, Some(reason::PERMISSION))
+    );
+    let empty = total_with("intel-rapl:1", "package-1", |f, name| f.write(name, "\n"));
+    assert_eq!(
+        (empty.status, empty.value, empty.reason),
+        (Status::Unavailable, None, Some(reason::INVALID))
+    );
+}
+
+#[test]
+fn an_unidentified_zone_that_is_never_added_does_not_hide_the_total() {
+    // a subzone is inside its package, and mmio repeats the package
+    for id in ["intel-rapl:0:0", "intel-rapl-mmio:0"] {
+        let total = total_with(id, "core", |f, name| f.deny(name));
+        assert_eq!(total.value, Some(10.0), "{id}");
+    }
+}

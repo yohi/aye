@@ -18,6 +18,8 @@ const MAX_ENTRIES: usize = 64;
 const MAX_DOMAINS: usize = 32;
 /// No domain draws this much, so a larger delta is not real consumption.
 const MAX_WATTS: f64 = 2_000.0;
+/// Name shown for a top-level zone whose own name could not be read
+const UNIDENTIFIED: &str = "unknown";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PowerDomain {
@@ -33,11 +35,14 @@ pub struct PowerDomain {
 }
 
 /// CPU package total. Subdomains are inside their package and psys covers
-/// more than the CPU, so neither is added.
+/// more than the CPU, so neither is added. An unidentified zone may be a
+/// package, so it leaves the total unavailable.
 pub fn package_power(domains: &[PowerDomain]) -> Observed<f64> {
     let packages: Vec<_> = domains
         .iter()
-        .filter(|d| d.parent.is_none() && d.name.starts_with("package-"))
+        .filter(|d| {
+            d.parent.is_none() && (d.name.starts_with("package-") || d.name == UNIDENTIFIED)
+        })
         .map(|d| &d.watts)
         .collect();
     let now = Stamp {
@@ -60,6 +65,7 @@ struct Zone {
     id: String,
     dir: PathBuf,
     name: String,
+    unidentified: Option<Failure>,
     max_uj: Option<u64>,
 }
 
@@ -93,7 +99,10 @@ impl PowerSampler {
         }
         let mut domains = Vec::with_capacity(self.zones.len());
         for zone in &self.zones {
-            let energy = sysfs.number::<u64>(&zone.dir.join("energy_uj"));
+            let energy = match &zone.unidentified {
+                Some(why) => Err(*why),
+                None => sysfs.number::<u64>(&zone.dir.join("energy_uj")),
+            };
             let watts = match energy {
                 Ok(energy) => {
                     let before = self.previous.insert(zone.id.clone(), (energy, now));
@@ -159,8 +168,14 @@ fn discover(sysfs: Sysfs<'_>, r: &Roots) -> Result<Vec<Zone>, Failure> {
             continue;
         };
         let dir = class.join(id);
-        let Ok(name) = sysfs.text(&dir.join("name")) else {
-            continue;
+        let name = sysfs
+            .text(&dir.join("name"))
+            .and_then(|n| if n.is_empty() { Err(INVALID) } else { Ok(n) });
+        let (name, unidentified) = match name {
+            Ok(name) => (name, None),
+            // Subzones and the MMIO copy are never added to the total.
+            Err(_) if id.matches(':').count() > 1 || id.starts_with("intel-rapl-mmio") => continue,
+            Err(why) => (UNIDENTIFIED.to_string(), Some(why)),
         };
         if zones.len() == MAX_DOMAINS {
             return Err(Failure::Definite(reason::INCOMPLETE));
@@ -170,6 +185,7 @@ fn discover(sysfs: Sysfs<'_>, r: &Roots) -> Result<Vec<Zone>, Failure> {
             max_uj: sysfs.number(&dir.join("max_energy_range_uj")).ok(),
             dir,
             name,
+            unidentified,
         });
     }
     // The MMIO interface reports the same package a second time.
