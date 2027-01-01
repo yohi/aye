@@ -1,6 +1,7 @@
 mod agents;
 pub mod app;
 mod llms;
+mod observe;
 mod overview;
 mod resources;
 pub mod widgets;

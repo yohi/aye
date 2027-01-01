@@ -1,9 +1,13 @@
 use crate::{
     collect::{
         agents::{Agent, AgentKind, AgentList},
+        observe::{
+            power::package_power,
+            sensors::{TempRole, Thermal},
+        },
         ollama::LoadedModel,
     },
-    model::{Observed, Status},
+    model::{Observed, Status, reason},
     store::{Config, Snapshot, Store},
     tui,
     view::{
@@ -430,11 +434,125 @@ fn doctor_text(s: &Snapshot) -> String {
                 s.agents.value.as_ref().map_or(&[], |l| l.agents.as_slice()),
                 |a| &a.repository,
             ),
+        doctor_line("disk_io", &s.disks)
+            + &inner_note(
+                "rates",
+                s.disks.value.as_ref().map_or(&[], |d| d.devices.as_slice()),
+                |d| &d.rates,
+            )
+            + &total_note(s.disks.value.as_ref().map(|d| &d.total)),
+        doctor_line("network_io", &s.network)
+            + &inner_note(
+                "rates",
+                s.network
+                    .value
+                    .as_ref()
+                    .map_or(&[], |n| n.interfaces.as_slice()),
+                |i| &i.rates,
+            )
+            + &total_note(s.network.value.as_ref().map(|n| &n.physical)),
+        doctor_line("psi_cpu", &s.pressure.cpu),
+        doctor_line("psi_memory", &s.pressure.memory),
+        doctor_line("psi_io", &s.pressure.io),
+        doctor_line(
+            "cpu_temperature",
+            &from(&s.thermal, |t| t.cpu_temperature()),
+        ),
+        doctor_line("package_power", &from(&s.power, |p| package_power(p))),
+        doctor_line("cpu_frequency", &s.cpufreq)
+            + &inner_note(
+                "current",
+                s.cpufreq.value.as_deref().unwrap_or_default(),
+                |p| &p.current_khz,
+            ),
+        doctor_line("nvme_temperature", &from(&s.thermal, nvme_temperature)),
+        doctor_line(
+            "gpu_temperature",
+            &from(&s.thermal, |t| {
+                gpu_reading(
+                    t,
+                    t.temps
+                        .iter()
+                        .find(|s| s.role == TempRole::Gpu)
+                        .map(|s| &s.celsius),
+                )
+            }),
+        ),
+        doctor_line(
+            "gpu_power",
+            &from(&s.thermal, |t| {
+                gpu_reading(t, t.gpu_power.first().map(|p| &p.watts))
+            }),
+        ),
+        doctor_line(
+            "fans",
+            &from(&s.thermal, |t| {
+                t.fans
+                    .iter()
+                    .map(|f| &f.rpm)
+                    .find(|o| o.status == Status::Ok)
+                    .or(t.fans.first().map(|f| &f.rpm))
+                    .cloned()
+                    .unwrap_or_else(not_reported)
+            }),
+        ),
         doctor_line("container_names", &s.container_names),
         doctor_line("ollama", &s.ollama),
         doctor_line("cloud_llm", &s.cloud_llm),
     ]
     .join("\n")
+}
+
+/// A value derived from a collection, or the collection's own status
+fn from<T, U: Clone>(outer: &Observed<T>, inner: impl Fn(&T) -> Observed<U>) -> Observed<U> {
+    match &outer.value {
+        Some(value) => inner(value),
+        None => Observed {
+            value: None,
+            status: outer.status,
+            source: outer.source,
+            observed_at_ms: None,
+            observed_boot_ms: None,
+            reason: outer.reason,
+        },
+    }
+}
+
+fn not_reported<T: Clone>() -> Observed<T> {
+    Observed::unsupported("sysfs/hwmon", reason::NOT_REPORTED)
+}
+
+/// NVMe temperatures are never polled; say so when a drive has a sensor.
+fn nvme_temperature(t: &Thermal) -> Observed<f64> {
+    t.skipped
+        .iter()
+        .find(|s| s.driver == "nvme")
+        .map_or_else(not_reported, |s| {
+            Observed::unavailable("sysfs/hwmon", s.reason)
+        })
+}
+
+fn gpu_reading(t: &Thermal, found: Option<&Observed<f64>>) -> Observed<f64> {
+    let skipped = t
+        .skipped
+        .iter()
+        .find(|s| matches!(s.driver.as_str(), "amdgpu" | "i915" | "xe" | "nouveau"));
+    match (found, skipped) {
+        (Some(o), _) => o.clone(),
+        (None, Some(s)) => Observed::unavailable("sysfs/hwmon", s.reason),
+        (None, None) => not_reported(),
+    }
+}
+
+fn total_note<T>(total: Option<&Observed<T>>) -> String {
+    match total {
+        Some(o) if o.status != Status::Ok => format!(
+            "  total {}{}",
+            status_name(o.status),
+            o.reason.map(|r| format!(": {r}")).unwrap_or_default()
+        ),
+        _ => String::new(),
+    }
 }
 
 fn accelerator_identity_note<T>(devices: &[T], identity: impl Fn(&T) -> String) -> String {

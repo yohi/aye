@@ -1,5 +1,5 @@
 use super::{
-    INVALID, Roots, classify,
+    INVALID, Roots, classify, read_small,
     storage::{MountTable, Probe, resolve_sysfs},
 };
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -254,18 +254,6 @@ fn read_npu(
         memory_bytes: Observed::from_result(memory, "sysfs/ivpu", now),
         runtime_power_state: Observed::from_result(power_state, "sysfs", now),
     })
-}
-
-fn read_small(path: &Path, limit: usize) -> Result<String, Failure> {
-    let file = std::fs::File::open(path).map_err(|error| classify(&error))?;
-    let mut bytes = Vec::with_capacity(limit.min(256));
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| classify(&error))?;
-    if bytes.len() > limit {
-        return Err(INVALID);
-    }
-    String::from_utf8(bytes).map_err(|_| INVALID)
 }
 
 fn parse_pci_id(value: &str) -> Option<(String, String)> {

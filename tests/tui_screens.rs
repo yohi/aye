@@ -69,14 +69,13 @@ fn system_reports_topology_and_resources_scroll_to_high_cpu_ids() {
     let mut app = on(Screen::Resources);
     app.terminal_width = 80;
     app.terminal_height = 24;
-    has(
-        &show(&app, &s, 80, 24),
+    scroll_to(
+        &mut app,
+        &s,
         &["Per-core CPU Usage", "CPU 00", "64%", "Pending"],
     );
-    press(&mut app, &s, &[Down; 28]);
-    has(&show(&app, &s, 80, 24), &["CPU 71"]);
-    press(&mut app, &s, &[Down; 40]);
-    has(&show(&app, &s, 80, 24), &["Swap", "Cache:"]);
+    scroll_to(&mut app, &s, &["CPU 71"]);
+    scroll_to(&mut app, &s, &["Swap", "Cache:"]);
 }
 
 #[test]
@@ -101,7 +100,7 @@ fn accelerator_panels_show_npu_usage_memory_and_power_state() {
     gpu.shared_memory_total = Observed::ok(4096, "sysfs", at(0));
     let overview = show(&on(Screen::Overview), &s, 160, 50);
     let system = show(&on(Screen::System), &s, 160, 50);
-    let resources = show(&on(Screen::Resources), &s, 160, 50);
+    let resources = show(&on(Screen::Resources), &s, 160, 100);
     let overview_npu = overview
         .lines()
         .find(|line| line.contains("NPU"))
@@ -460,6 +459,18 @@ fn group_details_show_head_disagreement_for_worktrees_and_repositories() {
     );
 }
 
+/// Scrolls an 80x24 screen down until everything wanted is on it.
+fn scroll_to(app: &mut App, s: &aye::store::Snapshot, wants: &[&str]) {
+    for _ in 0..200 {
+        let t = show(app, s, 80, 24);
+        if wants.iter().all(|w| t.contains(w)) {
+            return;
+        }
+        press(app, s, &[Down]);
+    }
+    panic!("never visible: {wants:?}\n{}", show(app, s, 80, 24));
+}
+
 fn has(t: &str, wants: &[&str]) {
     for w in wants {
         assert!(t.contains(w), "{w}\n{t}");
@@ -481,7 +492,7 @@ fn system_panel_grid_reflows_on_compact_terminals() {
 
 #[test]
 fn wide_resources_share_a_history_row_with_a_bounded_storage_bar() {
-    let text = show(&on(Screen::Resources), &snapshot(), 160, 50);
+    let text = show(&on(Screen::Resources), &snapshot(), 160, 100);
     assert!(
         text.lines()
             .any(|line| line.contains("CPU Usage") && line.contains("Memory Usage")),
@@ -516,7 +527,7 @@ fn resources_storage_keeps_same_filesystem_mounts_distinct() {
     filesystems.push(nested);
 
     for width in [48, 60, 160] {
-        let text = show(&on(Screen::Resources), &s, width, 44);
+        let text = show(&on(Screen::Resources), &s, width, 120);
         for (mount, value) in [
             ("/srv/volumes/app-a", "41%"),
             ("/srv/volumes/app-b", "83%~"),
@@ -552,7 +563,7 @@ fn resources_storage_distinguishes_mounts_with_the_same_shortened_suffix() {
 
     let mut missing = Vec::new();
     for width in [48, 60, 160] {
-        let text = show(&on(Screen::Resources), &s, width, 44);
+        let text = show(&on(Screen::Resources), &s, width, 120);
         let mounts = if width == 160 {
             ["/mnt/a/snapshots/current", "/mnt/b/snapshots/current"]
         } else {
@@ -582,7 +593,7 @@ fn resources_storage_marks_rows_if_both_shortened_ends_collide() {
     second.usage = Observed::unavailable("statvfs", reason::PERMISSION);
     filesystems.push(second);
 
-    let text = show(&on(Screen::Resources), &s, 48, 44);
+    let text = show(&on(Screen::Resources), &s, 48, 120);
     for (marker, usage) in [("#1 ", "41%"), ("#2 ", "n/a")] {
         assert!(
             text.lines().any(|line| line.contains(marker)
@@ -796,15 +807,10 @@ fn system_and_resources_show_measured_and_unsupported_values() {
     let mut app = on(Screen::Resources);
     app.terminal_width = 80;
     app.terminal_height = 24;
-    has(
-        &show(&app, &s, 80, 24),
-        &["12%", "58% used", "Per-core CPU Usage", "Pending"],
-    );
-    press(&mut app, &s, &[Down; 30]);
-    has(
-        &show(&app, &s, 80, 24),
-        &["1.92", "41%", "/nas", "nfs4", "Unsupported"],
-    );
+    has(&show(&app, &s, 80, 24), &["12%", "58% used"]);
+    scroll_to(&mut app, &s, &["Per-core CPU Usage", "Pending"]);
+    scroll_to(&mut app, &s, &["1.92"]);
+    scroll_to(&mut app, &s, &["41%", "/nas", "nfs4", "Unsupported"]);
 }
 
 #[test]
@@ -827,7 +833,7 @@ fn system_and_resources_show_sections_tables_and_graph_ranges() {
             "USED",
         ],
     );
-    let resources = show(&on(Screen::Resources), &s, 120, 40);
+    let resources = show(&on(Screen::Resources), &s, 120, 100);
     has(
         &resources,
         &[
@@ -847,7 +853,7 @@ fn system_and_resources_show_sections_tables_and_graph_ranges() {
 #[test]
 fn medium_resources_gives_load_average_a_full_row_without_changing_other_widths() {
     let s = snapshot();
-    let medium = show(&on(Screen::Resources), &s, 79, 40);
+    let medium = show(&on(Screen::Resources), &s, 79, 120);
     assert!(
         medium.contains("1.92  2.10  1.88"),
         "medium layout clipped load average values:\n{medium}"
@@ -857,16 +863,16 @@ fn medium_resources_gives_load_average_a_full_row_without_changing_other_widths(
         "{medium}"
     );
     for width in [60, 79] {
-        let short = show(&on(Screen::Resources), &s, width, 24);
+        let short = show(&on(Screen::Resources), &s, width, 120);
         assert!(
             short.contains("1.92  2.10  1.88"),
             "width {width}:\n{short}"
         );
     }
 
-    let narrow = show(&on(Screen::Resources), &s, 59, 40);
+    let narrow = show(&on(Screen::Resources), &s, 59, 120);
     assert!(narrow.contains("Load Average"));
-    let wide = show(&on(Screen::Resources), &s, 80, 24);
+    let wide = show(&on(Screen::Resources), &s, 80, 120);
     assert!(wide.contains("Swap / Load Average"));
 }
 

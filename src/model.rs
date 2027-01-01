@@ -25,6 +25,8 @@ pub mod reason {
     pub const REMOTE: &str = "remote filesystem";
     pub const UNIX_ONLY: &str = "only unix sockets are supported";
     pub const NOT_OBSERVABLE: &str = "not observable";
+    pub const PARTIAL_DEVICES: &str = "some devices not measured";
+    pub const POWER_SAVING: &str = "not polled to protect power saving";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

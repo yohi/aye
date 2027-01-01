@@ -7,6 +7,14 @@ use crate::{
         docker::{DockerSource, docker_endpoint, read_container_names},
         gpu::{Gpu, Npu, NpuSampler, read_gpus, read_npus},
         http::{Deadline, Endpoint},
+        observe::{
+            cpufreq::{FreqPolicy, FreqSampler},
+            disk::{DiskReport, DiskSampler},
+            net::{NetReport, NetSampler},
+            power::{PowerDomain, PowerSampler, package_power},
+            psi::{Pressure, read_pressure},
+            sensors::{SensorSampler, Thermal},
+        },
         ollama::{LoadedModel, ollama_endpoint, read_loaded_models},
         resources::{
             CpuSampler, CpuTopology, Host, LogicalCpu, Memory, architecture, read_host, read_load,
@@ -45,6 +53,19 @@ pub struct Snapshot {
     pub gpus: Observed<Vec<Gpu>>,
     #[serde(skip)]
     pub npus: Observed<Vec<Npu>>,
+    // Not part of CLI JSON v1.
+    #[serde(skip)]
+    pub disks: Observed<DiskReport>,
+    #[serde(skip)]
+    pub network: Observed<NetReport>,
+    #[serde(skip)]
+    pub pressure: Pressure,
+    #[serde(skip)]
+    pub thermal: Observed<Thermal>,
+    #[serde(skip)]
+    pub power: Observed<Vec<PowerDomain>>,
+    #[serde(skip)]
+    pub cpufreq: Observed<Vec<FreqPolicy>>,
     pub agents: Observed<AgentList>,
     pub container_names: Observed<BTreeMap<String, String>>,
     pub ollama: Observed<Vec<LoadedModel>>,
@@ -70,6 +91,12 @@ impl Snapshot {
             filesystems: Observed::pending("mountinfo"),
             gpus: Observed::pending("sysfs"),
             npus: Observed::pending("sysfs"),
+            disks: Observed::pending("proc/diskstats"),
+            network: Observed::pending("proc/net/dev"),
+            pressure: Pressure::default(),
+            thermal: Observed::pending("sysfs/hwmon"),
+            power: Observed::pending("sysfs/powercap"),
+            cpufreq: Observed::pending("sysfs/cpufreq"),
             agents: Observed::pending("proc"),
             container_names: Observed::pending("docker"),
             ollama: Observed::pending("ollama"),
@@ -130,6 +157,46 @@ impl Snapshot {
                     mark_stale(&mut npu.usage_percent, why);
                     mark_stale(&mut npu.memory_bytes, why);
                     mark_stale(&mut npu.runtime_power_state, why);
+                }
+            }),
+            disks: aged_with(&self.disks, now, fast_ms, |report, why| {
+                mark_stale(&mut report.total, why);
+                for d in &mut report.devices {
+                    mark_stale(&mut d.rates, why);
+                    mark_stale(&mut d.busy_percent, why);
+                }
+            }),
+            network: aged_with(&self.network, now, fast_ms, |report, why| {
+                mark_stale(&mut report.physical, why);
+                mark_stale(&mut report.virtual_total, why);
+                for i in &mut report.interfaces {
+                    mark_stale(&mut i.rates, why);
+                }
+            }),
+            pressure: Pressure {
+                cpu: self.pressure.cpu.aged(now, fast_ms),
+                memory: self.pressure.memory.aged(now, fast_ms),
+                io: self.pressure.io.aged(now, fast_ms),
+            },
+            thermal: aged_with(&self.thermal, now, fast_ms, |thermal, why| {
+                for t in &mut thermal.temps {
+                    mark_stale(&mut t.celsius, why);
+                }
+                for f in &mut thermal.fans {
+                    mark_stale(&mut f.rpm, why);
+                }
+                for g in &mut thermal.gpu_power {
+                    mark_stale(&mut g.watts, why);
+                }
+            }),
+            power: aged_with(&self.power, now, fast_ms, |domains, why| {
+                for d in domains {
+                    mark_stale(&mut d.watts, why);
+                }
+            }),
+            cpufreq: aged_with(&self.cpufreq, now, fast_ms, |policies, why| {
+                for p in policies {
+                    mark_stale(&mut p.current_khz, why);
                 }
             }),
             agents,
@@ -219,13 +286,15 @@ const STORAGE: &str = "storage";
 const AGENTS: &str = "agents";
 const DOCKER: &str = "docker";
 const OLLAMA: &str = "ollama";
+const OBSERVATION: &str = "observation";
 /// 最初の表示に必要な周期の数。CPU使用率は2回の計測で決まる
-const READY: [(&str, u32); 5] = [
+const READY: [(&str, u32); 6] = [
     (RESOURCES, 2),
     (STORAGE, 1),
     (AGENTS, 2),
     (DOCKER, 1),
     (OLLAMA, 1),
+    (OBSERVATION, 2),
 ];
 
 pub struct Store {
@@ -259,6 +328,12 @@ impl Store {
             Collector::RESOURCES,
         );
         store.spawn(STORAGE, fast, (), Collector::STORAGE);
+        store.spawn(
+            OBSERVATION,
+            fast,
+            ObserveContext::default(),
+            Collector::OBSERVATION,
+        );
         let scanner = AgentScanner::new(store.config.roots.clone());
         let watch = CpuWatch::default();
         store.spawn(AGENTS, fast, (scanner, watch), Collector::AGENTS);
@@ -505,6 +580,85 @@ impl Collector<(AgentScanner, CpuWatch)> {
     };
 }
 
+#[derive(Default)]
+struct ObserveContext {
+    disk: DiskSampler,
+    net: NetSampler,
+    sensors: SensorSampler,
+    power: PowerSampler,
+    frequency: FreqSampler,
+}
+
+impl Collector<ObserveContext> {
+    const OBSERVATION: Self = Self {
+        collect: |context, config| {
+            let (roots, clock) = (&config.roots, &config.clock);
+            let mounts = MountTable::read(roots);
+            let mounts = mounts.as_ref().map_err(|e| *e);
+            // Each source is stamped where it is read; rates use that time.
+            let disk_at = clock.now();
+            let disks = context
+                .disk
+                .sample(roots, mounts.ok(), &probe_link, disk_at);
+            let net_at = clock.now();
+            let network = context.net.sample(roots, mounts.ok(), &probe_link, net_at);
+            let pressure = read_pressure(roots, clock.now());
+            let power_at = clock.now();
+            let power = mounts.and_then(|m| context.power.sample(roots, m, &probe_link, power_at));
+            let thermal_at = clock.now();
+            let thermal =
+                mounts.and_then(|m| context.sensors.sample(roots, m, &probe_link, thermal_at));
+            let frequency_at = clock.now();
+            let cpufreq = mounts.and_then(|m| {
+                context
+                    .frequency
+                    .sample(roots, m, &probe_link, frequency_at)
+            });
+            Box::new(move |state| {
+                let (s, h) = (&mut state.snapshot, &mut state.history);
+                if let Some(total) = disks.as_ref().ok().and_then(|d| d.total.value) {
+                    h.disk_read.push(disk_at.boot_ms, total.read_bps);
+                    h.disk_write.push(disk_at.boot_ms, total.write_bps);
+                }
+                if let Some(total) = network.as_ref().ok().and_then(|n| n.physical.value) {
+                    h.net_rx.push(net_at.boot_ms, total.rx_bps);
+                    h.net_tx.push(net_at.boot_ms, total.tx_bps);
+                }
+                if let Some(celsius) = thermal
+                    .as_ref()
+                    .ok()
+                    .and_then(|t| t.cpu_temperature().value)
+                {
+                    h.cpu_temperature.push(thermal_at.boot_ms, celsius);
+                }
+                if let Some(watts) = power.as_ref().ok().and_then(|p| package_power(p).value) {
+                    h.package_power.push(power_at.boot_ms, watts);
+                }
+                s.disks.update(disks, disk_at);
+                s.network.update(network, net_at);
+                s.pressure = pressure;
+                s.thermal.update(thermal, thermal_at);
+                s.power.update(power, power_at);
+                s.cpufreq.update(cpufreq, frequency_at);
+            })
+        },
+        panicked: |context| {
+            *context = ObserveContext::default();
+            Box::new(|state| {
+                let s = &mut state.snapshot;
+                fail(&mut s.disks);
+                fail(&mut s.network);
+                fail(&mut s.pressure.cpu);
+                fail(&mut s.pressure.memory);
+                fail(&mut s.pressure.io);
+                fail(&mut s.thermal);
+                fail(&mut s.power);
+                fail(&mut s.cpufreq);
+            })
+        },
+    };
+}
+
 impl Collector<()> {
     const STORAGE: Self = Self {
         collect: |_, config| {
@@ -672,5 +826,69 @@ mod tests {
         );
         assert_eq!(snapshot.logical_cpus.reason, Some(reason::TIMEOUT));
         assert_eq!(snapshot.logical_cpus.value.as_ref().unwrap()[0].id, 0);
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use std::{fs, sync::Mutex};
+
+    /// Every read of the clock is 10 ms after the one before.
+    struct SteppingClock(Mutex<u64>);
+
+    impl Clock for SteppingClock {
+        fn now(&self) -> Stamp {
+            let mut ms = self.0.lock().unwrap();
+            *ms += 10;
+            Stamp {
+                boot_ms: *ms,
+                monotonic_ms: *ms,
+                unix_ms: *ms,
+            }
+        }
+    }
+
+    #[test]
+    fn each_source_is_published_with_the_time_it_was_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path().join("proc");
+        fs::create_dir_all(proc.join("self")).unwrap();
+        fs::create_dir_all(proc.join("net")).unwrap();
+        fs::write(
+            proc.join("self/mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n",
+        )
+        .unwrap();
+        let line = "eth0: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n";
+        fs::write(proc.join("net/dev"), format!("head\nhead\n{line}")).unwrap();
+        let config = Config {
+            roots: Roots {
+                proc,
+                sys: temp.path().join("sys"),
+                etc: temp.path().join("etc"),
+                home: None,
+            },
+            docker: DockerSource {
+                docker_host: None,
+                runtime_dir: None,
+            },
+            ollama: Endpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+            fast: Duration::from_secs(2),
+            slow: Duration::from_secs(10),
+            http_timeout: Duration::from_millis(10),
+            clock: Arc::new(SteppingClock(Mutex::new(0))),
+        };
+        let mut context = ObserveContext::default();
+        let mut state = State {
+            snapshot: Snapshot::empty(Stamp::default()),
+            history: History::default(),
+            cycles: BTreeMap::new(),
+        };
+        (Collector::OBSERVATION.collect)(&mut context, &config)(&mut state);
+        (Collector::OBSERVATION.collect)(&mut context, &config)(&mut state);
+        let network = state.snapshot.network;
+        let rates = &network.value.as_ref().unwrap().interfaces[0].rates;
+        assert_eq!(network.observed_boot_ms, rates.observed_boot_ms);
     }
 }
