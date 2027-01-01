@@ -48,9 +48,19 @@ use widgets::{ACCENT, DIM, SELECTED, WARN};
 
 const MIN_WIDTH: u16 = 24;
 const MIN_HEIGHT: u16 = 6;
-const CLOCK_WIDTH: u16 = 14;
+const CLOCK_WIDTH: u16 = 15;
 const MAX_WAIT_MS: u64 = 250;
 const MAX_QUEUED: usize = 64;
+
+#[cfg(test)]
+mod tests {
+    use super::CLOCK_WIDTH;
+
+    #[test]
+    fn clock_width_fits_delay_status_and_time() {
+        assert!(CLOCK_WIDTH >= "DELAY  00:00:00".len() as u16);
+    }
+}
 
 fn chrome_rows(width: u16, height: u16, screen: Screen, has_alert: bool) -> (u16, u16, u16) {
     let tabs = u16::from(width >= 64);
