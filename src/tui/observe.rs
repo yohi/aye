@@ -97,47 +97,89 @@ pub(super) fn summary(s: &Snapshot, width: u16) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let rate = |o: Observed<f64>| worded(&o, |v| fmt_rate(*v));
-    let io = format!(
-        "Disk R {} W {} · Net RX {} TX {}",
-        rate(disk_total(s, |r| r.read_bps)),
-        rate(disk_total(s, |r| r.write_bps)),
-        rate(net_total(s, |r| r.rx_bps)),
-        rate(net_total(s, |r| r.tx_bps)),
+    let width = usize::from(width);
+    let pair = |first: String, second: String| packed(vec![first, second], " ", width);
+    let mut io = pair(
+        format!("Disk R {}", rate(disk_total(s, |r| r.read_bps))),
+        format!("W {}", rate(disk_total(s, |r| r.write_bps))),
     );
-    let heat = format!(
-        "CPU {} · Pkg {}",
-        worded(&temperature(s), fmt_celsius),
-        worded(&watts(s), fmt_watts)
-    );
-    let joined = format!("{io} · {heat}");
-    if joined.width() <= usize::from(width) {
-        vec![Line::raw(joined)]
+    io.extend(pair(
+        format!("Net RX {}", rate(net_total(s, |r| r.rx_bps))),
+        format!("TX {}", rate(net_total(s, |r| r.tx_bps))),
+    ));
+    let heat = vec![
+        format!("CPU {}", worded(&temperature(s), fmt_celsius)),
+        format!("Pkg {}", worded(&watts(s), fmt_watts)),
+    ];
+    let joined = format!("{} · {}", io.join(" · "), heat.join(" · "));
+    let lines = if joined.width() <= width {
+        vec![joined]
     } else {
-        vec![Line::raw(io), Line::raw(heat)]
-    }
+        let mut lines = packed(io, " · ", width);
+        lines.extend(packed(heat, " · ", width));
+        lines
+    };
+    lines.into_iter().map(Line::raw).collect()
 }
 
-/// Warns only against the threshold the sensor itself publishes.
-pub(super) fn temperature_warning(s: &Snapshot) -> Option<Line<'static>> {
-    let sensor = s.thermal.value.as_ref()?.cpu_package()?;
-    let value = sensor
-        .celsius
+/// Joins parts into as few lines as fit the width. A part is never cut.
+fn packed(parts: Vec<String>, separator: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in parts {
+        match lines.last_mut() {
+            Some(line) if line.width() + separator.width() + part.width() <= width => {
+                *line += separator;
+                *line += &part;
+            }
+            _ => lines.push(part),
+        }
+    }
+    lines
+}
+
+/// Warns only against the threshold each package sensor itself publishes.
+pub(super) fn temperature_warning(s: &Snapshot) -> Vec<Line<'static>> {
+    let packages: Vec<_> = s
+        .thermal
         .value
-        .filter(|_| sensor.celsius.status == Status::Ok)?;
-    let limit = sensor.high.or(sensor.critical.map(|c| c - 10.0))?;
-    (value >= limit).then(|| {
+        .iter()
+        .flat_map(|t| &t.temps)
+        .filter(|t| t.role == TempRole::CpuPackage)
+        .collect();
+    let mut lines = Vec::new();
+    for sensor in &packages {
+        let Some(value) = sensor
+            .celsius
+            .value
+            .filter(|_| sensor.celsius.status == Status::Ok)
+        else {
+            continue;
+        };
+        let Some(limit) = sensor.high.or(sensor.critical.map(|c| c - 10.0)) else {
+            continue;
+        };
+        if value < limit {
+            continue;
+        }
         let critical = sensor
             .critical
             .map_or_else(String::new, |c| format!(", critical {}", fmt_celsius(&c)));
-        Line::styled(
+        // Several packages look alike without their labels.
+        let which = sensor
+            .label
+            .as_deref()
+            .filter(|_| packages.len() > 1)
+            .map_or_else(String::new, |l| format!(" · {}", clean(l)));
+        lines.push(Line::styled(
             format!(
-                "! CPU package {} (sensor high {}{critical})",
+                "! CPU package {}{which} (sensor high {}{critical})",
                 fmt_celsius(&value),
                 fmt_celsius(&limit)
             ),
             WARN,
-        )
-    })
+        ));
+    }
+    lines
 }
 
 /// A value, or the status with its reason

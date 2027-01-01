@@ -1014,3 +1014,87 @@ fn unidentified_zones_are_not_deduplicated_by_their_placeholder_name() {
     let domains = sample_power(&f, &mut PowerSampler::default(), 1_000);
     assert_eq!(domains.len(), 2, "{domains:?}");
 }
+
+// ---- Review follow-ups ----
+
+#[test]
+fn stale_package_readings_give_a_stale_total_with_the_oldest_time() {
+    let domain = |name: &str, status, ms| PowerDomain {
+        id: name.into(),
+        name: name.into(),
+        parent: None,
+        watts: Observed {
+            status,
+            reason: (status == Status::Stale).then_some(reason::EXPIRED),
+            ..Observed::ok(10.0, "sysfs/powercap", at(ms))
+        },
+        energy_joules: None,
+    };
+    let total = package_power(&[
+        domain("package-0", Status::Stale, 2_000),
+        domain("package-1", Status::Ok, 5_000),
+    ]);
+    assert_eq!(
+        (
+            total.status,
+            total.value,
+            total.observed_boot_ms,
+            total.reason
+        ),
+        (
+            Status::Stale,
+            Some(20.0),
+            Some(2_000),
+            Some(reason::EXPIRED)
+        )
+    );
+    let mut missing = domain("package-1", Status::Ok, 5_000);
+    missing.watts = Observed::unavailable("sysfs/powercap", reason::PERMISSION);
+    let total = package_power(&[domain("package-0", Status::Stale, 2_000), missing]);
+    assert_eq!((total.status, total.value), (Status::Unavailable, None));
+}
+
+#[test]
+fn a_zone_renamed_under_the_same_id_starts_over() {
+    let f = FakeRoot::new();
+    let mut s = PowerSampler::default();
+    zone(&f, "intel-rapl:0", "package-0", 1_000_000);
+    sample_power(&f, &mut s, 1_000);
+    zone(&f, "intel-rapl:0", "package-1", 21_000_000);
+    let d = sample_power(&f, &mut s, 3_000);
+    assert_eq!(d[0].name, "package-1");
+    assert_eq!(d[0].watts.status, Status::Pending);
+    zone(&f, "intel-rapl:0", "package-1", 41_000_000);
+    assert_eq!(sample_power(&f, &mut s, 5_000)[0].watts.value, Some(10.0));
+}
+
+#[test]
+fn changed_disk_attributes_are_read_again() {
+    let f = FakeRoot::new();
+    disks(&f, 1);
+    let dm = "sys/devices/virtual/block/dm-0";
+    f.write(&format!("{dm}/slaves/sda/dev"), "8:0\n");
+    let mut s = DiskSampler::default();
+    let first = sample_disks(&mut s, &f, 1_000);
+    assert_eq!(disk(&first, "dm-0").backing, ["sda"]);
+    assert_eq!(disk(&first, "dm-0").mapper, None);
+    f.write(&format!("{dm}/slaves/sdb/dev"), "8:16\n");
+    f.write(&format!("{dm}/dm/name"), "root\n");
+    let later = sample_disks(&mut s, &f, 12_000);
+    assert_eq!(disk(&later, "dm-0").backing, ["sda", "sdb"]);
+    assert_eq!(disk(&later, "dm-0").mapper.as_deref(), Some("root"));
+}
+
+#[test]
+fn a_virtual_interface_with_a_peer_link_is_not_assumed_to_be_veth() {
+    let f = FakeRoot::new();
+    // ipvlan publishes no DEVTYPE either, and its iflink names the parent
+    iface(&f, "ipvlan0", VIRT, 9, 1, "");
+    f.write(&format!("sys/{VIRT}/ipvlan0/iflink"), "2\n");
+    f.write(
+        "proc/net/dev",
+        &format!("{NET_HEADER}{}", netline("ipvlan0", 1, 1)),
+    );
+    let r = sample_net(&mut NetSampler::default(), &f, 1_000);
+    assert_eq!(nic(&r, "ipvlan0").kind, NetKind::Virtual);
+}

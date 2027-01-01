@@ -596,45 +596,50 @@ impl Collector<ObserveContext> {
             let mounts = MountTable::read(roots);
             let mounts = mounts.as_ref().map_err(|e| *e);
             // Each source is stamped where it is read; rates use that time.
-            let now = clock.now();
-            let disks = context.disk.sample(roots, mounts.ok(), &probe_link, now);
-            let network = context
-                .net
-                .sample(roots, mounts.ok(), &probe_link, clock.now());
+            let disk_at = clock.now();
+            let disks = context
+                .disk
+                .sample(roots, mounts.ok(), &probe_link, disk_at);
+            let net_at = clock.now();
+            let network = context.net.sample(roots, mounts.ok(), &probe_link, net_at);
             let pressure = read_pressure(roots, clock.now());
             let power_at = clock.now();
             let power = mounts.and_then(|m| context.power.sample(roots, m, &probe_link, power_at));
+            let thermal_at = clock.now();
             let thermal =
-                mounts.and_then(|m| context.sensors.sample(roots, m, &probe_link, clock.now()));
-            let cpufreq =
-                mounts.and_then(|m| context.frequency.sample(roots, m, &probe_link, clock.now()));
+                mounts.and_then(|m| context.sensors.sample(roots, m, &probe_link, thermal_at));
+            let frequency_at = clock.now();
+            let cpufreq = mounts.and_then(|m| {
+                context
+                    .frequency
+                    .sample(roots, m, &probe_link, frequency_at)
+            });
             Box::new(move |state| {
                 let (s, h) = (&mut state.snapshot, &mut state.history);
-                let at = now.boot_ms;
                 if let Some(total) = disks.as_ref().ok().and_then(|d| d.total.value) {
-                    h.disk_read.push(at, total.read_bps);
-                    h.disk_write.push(at, total.write_bps);
+                    h.disk_read.push(disk_at.boot_ms, total.read_bps);
+                    h.disk_write.push(disk_at.boot_ms, total.write_bps);
                 }
                 if let Some(total) = network.as_ref().ok().and_then(|n| n.physical.value) {
-                    h.net_rx.push(at, total.rx_bps);
-                    h.net_tx.push(at, total.tx_bps);
+                    h.net_rx.push(net_at.boot_ms, total.rx_bps);
+                    h.net_tx.push(net_at.boot_ms, total.tx_bps);
                 }
                 if let Some(celsius) = thermal
                     .as_ref()
                     .ok()
                     .and_then(|t| t.cpu_temperature().value)
                 {
-                    h.cpu_temperature.push(at, celsius);
+                    h.cpu_temperature.push(thermal_at.boot_ms, celsius);
                 }
                 if let Some(watts) = power.as_ref().ok().and_then(|p| package_power(p).value) {
-                    h.package_power.push(at, watts);
+                    h.package_power.push(power_at.boot_ms, watts);
                 }
-                s.disks.update(disks, now);
-                s.network.update(network, now);
+                s.disks.update(disks, disk_at);
+                s.network.update(network, net_at);
                 s.pressure = pressure;
-                s.thermal.update(thermal, now);
-                s.power.update(power, now);
-                s.cpufreq.update(cpufreq, now);
+                s.thermal.update(thermal, thermal_at);
+                s.power.update(power, power_at);
+                s.cpufreq.update(cpufreq, frequency_at);
             })
         },
         panicked: |context| {
@@ -821,5 +826,69 @@ mod tests {
         );
         assert_eq!(snapshot.logical_cpus.reason, Some(reason::TIMEOUT));
         assert_eq!(snapshot.logical_cpus.value.as_ref().unwrap()[0].id, 0);
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use std::{fs, sync::Mutex};
+
+    /// Every read of the clock is 10 ms after the one before.
+    struct SteppingClock(Mutex<u64>);
+
+    impl Clock for SteppingClock {
+        fn now(&self) -> Stamp {
+            let mut ms = self.0.lock().unwrap();
+            *ms += 10;
+            Stamp {
+                boot_ms: *ms,
+                monotonic_ms: *ms,
+                unix_ms: *ms,
+            }
+        }
+    }
+
+    #[test]
+    fn each_source_is_published_with_the_time_it_was_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path().join("proc");
+        fs::create_dir_all(proc.join("self")).unwrap();
+        fs::create_dir_all(proc.join("net")).unwrap();
+        fs::write(
+            proc.join("self/mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n",
+        )
+        .unwrap();
+        let line = "eth0: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n";
+        fs::write(proc.join("net/dev"), format!("head\nhead\n{line}")).unwrap();
+        let config = Config {
+            roots: Roots {
+                proc,
+                sys: temp.path().join("sys"),
+                etc: temp.path().join("etc"),
+                home: None,
+            },
+            docker: DockerSource {
+                docker_host: None,
+                runtime_dir: None,
+            },
+            ollama: Endpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+            fast: Duration::from_secs(2),
+            slow: Duration::from_secs(10),
+            http_timeout: Duration::from_millis(10),
+            clock: Arc::new(SteppingClock(Mutex::new(0))),
+        };
+        let mut context = ObserveContext::default();
+        let mut state = State {
+            snapshot: Snapshot::empty(Stamp::default()),
+            history: History::default(),
+            cycles: BTreeMap::new(),
+        };
+        (Collector::OBSERVATION.collect)(&mut context, &config)(&mut state);
+        (Collector::OBSERVATION.collect)(&mut context, &config)(&mut state);
+        let network = state.snapshot.network;
+        let rates = &network.value.as_ref().unwrap().interfaces[0].rates;
+        assert_eq!(network.observed_boot_ms, rates.observed_boot_ms);
     }
 }

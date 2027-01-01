@@ -9,9 +9,12 @@ use crate::{
         INVALID, Roots,
         storage::{MountTable, Probe},
     },
-    model::{Failure, Observed, reason},
+    model::{Failure, Observed, Status, reason},
 };
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 const SOURCE: &str = "sysfs/powercap";
 const MAX_ENTRIES: usize = 64;
@@ -45,6 +48,26 @@ pub fn package_power(domains: &[PowerDomain]) -> Observed<f64> {
         })
         .map(|d| &d.watts)
         .collect();
+    // Every package has a reading but some are old: the total is as old as
+    // the oldest of them.
+    let measured: Option<Vec<f64>> = packages
+        .iter()
+        .map(|o| {
+            o.value
+                .filter(|_| matches!(o.status, Status::Ok | Status::Stale))
+        })
+        .collect();
+    if let Some(watts) = measured
+        && let Some(stale) = packages.iter().find(|o| o.status == Status::Stale)
+        && let Some(oldest) = packages.iter().min_by_key(|o| o.observed_boot_ms)
+    {
+        return Observed {
+            value: Some(watts.iter().sum()),
+            reason: stale.reason,
+            status: Status::Stale,
+            ..(**oldest).clone()
+        };
+    }
     let now = Stamp {
         boot_ms: packages
             .iter()
@@ -59,6 +82,13 @@ pub fn package_power(domains: &[PowerDomain]) -> Observed<f64> {
         monotonic_ms: 0,
     };
     complete(&packages, SOURCE, now, |watts| watts.iter().sum())
+}
+
+/// A zone's own name; an empty one identifies nothing
+fn zone_name(sysfs: Sysfs<'_>, dir: &Path) -> Result<String, Failure> {
+    sysfs
+        .text(&dir.join("name"))
+        .and_then(|n| if n.is_empty() { Err(INVALID) } else { Ok(n) })
 }
 
 struct Zone {
@@ -86,13 +116,27 @@ impl PowerSampler {
     ) -> Result<Vec<PowerDomain>, Failure> {
         let sysfs = Sysfs { mounts, probe };
         let missing = Failure::Unsupported(reason::NOT_REPORTED);
-        if due(self.discovered_at, now) {
+        // An id can be registered again for another zone, so its cached name
+        // and energy baseline hold only while the name stays the same.
+        let renamed: Vec<String> = self
+            .zones
+            .iter()
+            .filter(|z| {
+                let cached = z.unidentified.map_or_else(|| Ok(z.name.clone()), Err);
+                zone_name(sysfs, &z.dir) != cached
+            })
+            .map(|z| z.id.clone())
+            .collect();
+        if !renamed.is_empty() || due(self.discovered_at, now) {
             match discover(sysfs, r) {
                 Ok(zones) => self.zones = zones,
                 Err(Failure::Definite(reason::NOT_FOUND)) => return Err(missing),
                 Err(e) => return Err(e),
             }
             self.discovered_at = Some(now.boot_ms);
+            for id in &renamed {
+                self.previous.remove(id);
+            }
         }
         if self.zones.is_empty() {
             return Err(missing);
@@ -168,10 +212,7 @@ fn discover(sysfs: Sysfs<'_>, r: &Roots) -> Result<Vec<Zone>, Failure> {
             continue;
         };
         let dir = class.join(id);
-        let name = sysfs
-            .text(&dir.join("name"))
-            .and_then(|n| if n.is_empty() { Err(INVALID) } else { Ok(n) });
-        let (name, unidentified) = match name {
+        let (name, unidentified) = match zone_name(sysfs, &dir) {
             Ok(name) => (name, None),
             // A subzone is inside its parent and is never added to the total.
             Err(_) if id.matches(':').count() > 1 => continue,

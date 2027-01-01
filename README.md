@@ -166,9 +166,9 @@ Agentの検出:
 - **NVMeの温度**: 読むたびにドライブへSMARTのGet Log Pageコマンドが送られるため、読みません。SATAの `drivetemp` も同様です。
 - **Wi-Fi(`mt7*`、`iwlwifi*`)の温度**: ファームウェアへの問い合わせになり得るため、読みません。
 - **GPUの温度と電力**: そのGPUがRuntime PMでサスペンドし得ない場合(`power/control` が `on`、または状態が `unsupported`)だけ読みます。
-- **上記以外の未確認のDriver**: 読みません。対象は `coretemp`、`k10temp`、`zenpower`、`acpitz`、`acpi_fan`、`asus`、`it87`、`nct*` と前述のGPU Driverです。
+- **上記以外の未確認のDriver**: 読みません。対象は `coretemp`、`k10temp`、`zenpower`、`acpitz`、`acpi_fan`、`asus`、`it87`、`nct*` と、GPU Driverの `amdgpu`、`i915`、`xe`、`nouveau` です。
 
-読まなかったセンサーは、System Infoと `aye doctor` に理由を示します。CLI JSON v1には、この節と前節の項目を追加していません。
+読まなかったセンサーの理由は、System Infoにはすべて表示します。`aye doctor` が示すのはNVMeとGPUのセンサーの理由だけです。CLI JSON v1には、この節と前節の項目を追加していません。
 
 ## 取得できないもの
 - リモートマウント(NFS、CIFS、SSHFSなど)は、一覧に出しますが容量は取得しません。意図しない外部通信を避けるためです。種類の分からないマウントは一覧に出しません。

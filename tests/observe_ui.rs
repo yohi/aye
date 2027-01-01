@@ -316,13 +316,15 @@ fn store_collects_observations_keeps_history_and_survives_missing_sources() {
         "259 0 nvme0n1 1 0 1 0 1 0 1 0 0 1 0 0 0 0 0 0 0\n",
     );
     let store = Store::start(config(&f, closed_port()));
-    wait_until("disk history", || {
-        store
-            .history()
-            .disk_read
-            .last(store.now().boot_ms, 2)
-            .iter()
-            .any(Option::is_some)
+    // the resources collector publishes memory on its own thread
+    wait_until("disk history and memory", || {
+        store.snapshot().memory.status == Status::Ok
+            && store
+                .history()
+                .disk_read
+                .last(store.now().boot_ms, 2)
+                .iter()
+                .any(Option::is_some)
     });
     let s = store.snapshot();
     assert_eq!(s.disks.status, Status::Ok);
@@ -373,4 +375,33 @@ fn rate_history_is_scaled_to_its_own_peak() {
         .map(|c| c.symbol())
         .collect();
     assert!(text.contains("peak 200MiB/s"), "{text}");
+}
+
+#[test]
+fn a_narrow_overview_keeps_every_rate() {
+    let mut s = observed();
+    s.disks = Observed::unavailable("proc/diskstats", reason::PERMISSION);
+    s.network = Observed::unavailable("proc/net/dev", reason::PERMISSION);
+    for w in [24, 48, 60] {
+        let t = show(&App::default(), &s, w, 60);
+        has(&t, &["R Unavailable", "W Unavailable"]);
+        has(&t, &["RX Unavailable", "TX Unavailable", "Pkg"]);
+    }
+}
+
+#[test]
+fn every_cpu_package_is_checked_against_its_own_threshold() {
+    let mut s = observed();
+    s.alerts.clear();
+    let temps = &mut s.thermal.value.as_mut().unwrap().temps;
+    temps[0].celsius = ok(84.0);
+    temps[0].high = Some(90.0);
+    let mut second = temps[0].clone();
+    second.label = Some("Package id 1".into());
+    second.celsius = ok(80.0);
+    second.high = Some(75.0);
+    temps.push(second);
+    let t = show(&App::default(), &s, 160, 50);
+    has(&t, &["! CPU package 80°C", "Package id 1", "high 75°C"]);
+    assert!(!t.contains("! CPU package 84"), "{t}");
 }

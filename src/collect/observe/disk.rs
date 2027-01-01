@@ -1,4 +1,4 @@
-use super::{Sysfs, complete, interval_secs, read_small};
+use super::{Sysfs, complete, due, interval_secs, read_small};
 use crate::{
     clock::Stamp,
     collect::{
@@ -143,6 +143,7 @@ struct Previous {
     /// Changes when a name is reused by another device
     sequence: Option<u64>,
     identity: Identity,
+    identified_at: u64,
     counters: Counters,
     at: Stamp,
 }
@@ -174,10 +175,15 @@ impl DiskSampler {
             let before = previous
                 .remove(&line.name)
                 .filter(|p| p.devno == line.devno && p.sequence == sequence);
-            // Classification does not change for one device, so it is read once.
-            let identity = match &before {
-                Some(p) if p.identity.kind != DiskKind::Unknown => p.identity.clone(),
-                _ => identify(&line.name, dir.as_ref(), &r.sys),
+            // A dm or md device can be renamed or rebuilt in place, and a
+            // failed read is retried, so attributes are reused only for a while.
+            let (identity, identified_at) = match &before {
+                Some(p)
+                    if p.identity.kind != DiskKind::Unknown && !due(Some(p.identified_at), now) =>
+                {
+                    (p.identity.clone(), p.identified_at)
+                }
+                _ => (identify(&line.name, dir.as_ref(), &r.sys), now.boot_ms),
             };
             let (rates, busy) = rates(before.as_ref(), line.counters, now);
             devices.push(DiskDevice {
@@ -198,6 +204,7 @@ impl DiskSampler {
                     devno: line.devno,
                     sequence,
                     identity,
+                    identified_at,
                     counters: line.counters,
                     at: now,
                 },

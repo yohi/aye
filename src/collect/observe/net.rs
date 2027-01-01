@@ -289,7 +289,13 @@ fn describe(
         (Ok(768 | 769 | 776 | 778 | 823 | 65534), _) => NetKind::Tunnel,
         _ if device.is_ok() => NetKind::Physical,
         _ if !matches!(device, Err(Failure::Definite(reason::NOT_FOUND))) => NetKind::Unknown,
-        (_, None) if is_virtual && link.is_some() && link != ifindex => NetKind::Veth,
+        // sysfs has no veth marker, and ipvlan or gretap also name another
+        // link, so the conventional name is required as well.
+        (_, None)
+            if is_virtual && name.starts_with("veth") && link.is_some() && link != ifindex =>
+        {
+            NetKind::Veth
+        }
         _ if is_virtual => NetKind::Virtual,
         _ => NetKind::Unknown,
     };
