@@ -158,6 +158,10 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
     if help_height > 0 {
         let guide = if app.screen == Screen::Agents && app.filtering {
             "Type to filter  Enter Apply  Esc Clear"
+        } else if app.screen == Screen::Agents
+            && (app.detail.is_some() || app.group_detail.is_some())
+        {
+            "↑↓ j/k Scroll details  Esc Back  q Quit"
         } else if app.screen == Screen::Agents {
             "v View  s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Back  q Quit"
         } else if matches!(app.screen, Screen::System | Screen::Resources) {

@@ -340,14 +340,45 @@ fn status_name(status: Status) -> &'static str {
 fn doctor_text(s: &Snapshot) -> String {
     [
         doctor_line("host", &s.host),
+        doctor_line("architecture", &s.architecture),
+        doctor_line("cpu_topology", &s.topology)
+            + if s
+                .topology
+                .value
+                .as_ref()
+                .is_some_and(|t| t.packages.is_none())
+            {
+                "  packages not reported"
+            } else {
+                ""
+            },
         doctor_line("uptime_secs", &s.uptime_secs),
         doctor_line("cpu_percent", &s.cpu_percent),
-        doctor_line("memory", &s.memory),
+        doctor_line("logical_cpus", &s.logical_cpus)
+            + &inner_note(
+                "usage",
+                s.logical_cpus.value.as_deref().unwrap_or_default(),
+                |c| &c.usage,
+            ),
+        doctor_line("memory", &s.memory) + &memory_note(s),
         doctor_line("load", &s.load),
         doctor_line("filesystems", &s.filesystems)
-            + &inner_note("capacity", &s.filesystems, |f| &f.usage),
-        doctor_line("gpus", &s.gpus) + &inner_note("usage", &s.gpus, |g| &g.usage_percent),
+            + &inner_note(
+                "capacity",
+                s.filesystems.value.as_deref().unwrap_or_default(),
+                |f| &f.usage,
+            ),
+        doctor_line("gpus", &s.gpus)
+            + &inner_note("usage", s.gpus.value.as_deref().unwrap_or_default(), |g| {
+                &g.usage_percent
+            }),
         doctor_line("agents", &s.agents) + &agents_note(s.agents.value.as_ref()),
+        doctor_line("repository", &s.agents)
+            + &inner_note(
+                "git identity",
+                s.agents.value.as_ref().map_or(&[], |l| l.agents.as_slice()),
+                |a| &a.repository,
+            ),
         doctor_line("container_names", &s.container_names),
         doctor_line("ollama", &s.ollama),
         doctor_line("cloud_llm", &s.cloud_llm),
@@ -362,12 +393,7 @@ fn doctor_line<T>(item: &str, o: &Observed<T>) -> String {
 }
 
 /// 一覧は取れても中の値が取れていなければ、その件数と理由を添える。どれのことかは書かない
-fn inner_note<T, U>(
-    what: &str,
-    list: &Observed<Vec<T>>,
-    inner: impl Fn(&T) -> &Observed<U>,
-) -> String {
-    let list = list.value.as_deref().unwrap_or_default();
+fn inner_note<T, U>(what: &str, list: &[T], inner: impl Fn(&T) -> &Observed<U>) -> String {
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     for o in list.iter().map(inner).filter(|o| o.status != Status::Ok) {
         let reason = o.reason.map(|r| format!(": {r}")).unwrap_or_default();
@@ -388,6 +414,27 @@ fn inner_note<T, U>(
         list.len(),
         reasons.join(", ")
     )
+}
+
+fn memory_note(s: &Snapshot) -> String {
+    let Some(m) = &s.memory.value else {
+        return String::new();
+    };
+    let absent = [
+        ("free", m.free),
+        ("buffers", m.buffers),
+        ("cached", m.cached),
+        ("reclaimable", m.reclaimable),
+        ("cache", m.cache()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.is_none().then_some(name))
+    .collect::<Vec<_>>();
+    if absent.is_empty() {
+        String::new()
+    } else {
+        format!("  unavailable: {}", absent.join(", "))
+    }
 }
 
 fn agents_note(list: Option<&AgentList>) -> String {

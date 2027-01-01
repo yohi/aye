@@ -40,6 +40,8 @@ pub enum MountKind {
 
 #[derive(Clone, Debug)]
 pub struct Mount {
+    pub id: u64,
+    pub parent_id: u64,
     pub path: PathBuf,
     pub fs_type: String,
     pub kind: MountKind,
@@ -77,6 +79,14 @@ impl MountTable {
                 table.proc_hides_pids = Some(hides_pids(fields[5]) || hides_pids(super_options));
             }
             table.mounts.push(Mount {
+                id: std::str::from_utf8(fields[0])
+                    .map_err(|_| INVALID)?
+                    .parse()
+                    .map_err(|_| INVALID)?,
+                parent_id: std::str::from_utf8(fields[1])
+                    .map_err(|_| INVALID)?
+                    .parse()
+                    .map_err(|_| INVALID)?,
                 path,
                 kind: kind_of(&fs_type),
                 fs_type,
@@ -89,6 +99,67 @@ impl MountTable {
     /// pathに至るマウントがすべてLocalかTmpfsならtrue。ファイルには触れない
     pub fn is_safe(&self, path: &Path) -> bool {
         self.all_on_path(path, is_local)
+    }
+
+    /// A pinned fd must still be on the visible, approved mount at this path.
+    pub(super) fn verified_mount(&self, path: &Path, id: u64) -> Option<&Path> {
+        if !self.is_safe(path) {
+            return None;
+        }
+        let nearest = self
+            .mounts
+            .iter()
+            .filter(|m| path.starts_with(&m.path) && self.is_visible(m))
+            .max_by_key(|m| m.path.as_os_str().len())?;
+        (nearest.id == id).then_some(nearest.path.as_path())
+    }
+
+    fn is_visible(&self, mount: &Mount) -> bool {
+        let mut current = mount;
+        let mut child_path = None;
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(current.id) {
+                return false;
+            }
+            if child_path != Some(current.path.as_path()) {
+                let topmost = self
+                    .mounts
+                    .iter()
+                    .rev()
+                    .find(|candidate| candidate.path == current.path);
+                if topmost.is_none_or(|topmost| topmost.id != current.id) {
+                    return false;
+                }
+            }
+            if current.parent_id == 0 {
+                return true;
+            }
+            let Some(parent) = self
+                .mounts
+                .iter()
+                .find(|candidate| candidate.id == current.parent_id)
+            else {
+                return current.path == Path::new("/");
+            };
+            let Some(current_index) = self
+                .mounts
+                .iter()
+                .position(|candidate| candidate.id == current.id)
+            else {
+                return false;
+            };
+            if self.mounts.iter().skip(current_index + 1).any(|candidate| {
+                candidate.parent_id == parent.id
+                    && candidate.path != parent.path
+                    && candidate.path.starts_with(&parent.path)
+                    && current.path.starts_with(&candidate.path)
+            }) {
+                return false;
+            }
+            child_path = Some(current.path.as_path());
+            current = parent;
+        }
     }
 
     /// sysfsの中を読む収集用。is_safeの条件に加えて、sysfsのマウントだけを通す
@@ -279,4 +350,163 @@ fn unescape(field: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_mount_rejects_a_hidden_mount_at_the_visible_mount_path() {
+        let table = MountTable {
+            mounts: vec![
+                Mount {
+                    id: 10,
+                    parent_id: 0,
+                    path: PathBuf::from("/work"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/old".into(),
+                },
+                Mount {
+                    id: 11,
+                    parent_id: 0,
+                    path: PathBuf::from("/work"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/new".into(),
+                },
+            ],
+            proc_hides_pids: None,
+        };
+
+        assert_eq!(table.verified_mount(Path::new("/work/project"), 10), None);
+        assert_eq!(
+            table.verified_mount(Path::new("/work/project"), 11),
+            Some(Path::new("/work"))
+        );
+    }
+
+    #[test]
+    fn verified_mount_accepts_visible_overmount_with_same_path_parent() {
+        let table = MountTable {
+            mounts: vec![
+                Mount {
+                    id: 1,
+                    parent_id: 0,
+                    path: PathBuf::from("/"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/root".into(),
+                },
+                Mount {
+                    id: 10,
+                    parent_id: 1,
+                    path: PathBuf::from("/work"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/old".into(),
+                },
+                Mount {
+                    id: 11,
+                    parent_id: 10,
+                    path: PathBuf::from("/work"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/new".into(),
+                },
+                Mount {
+                    id: 12,
+                    parent_id: 11,
+                    path: PathBuf::from("/work/child"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/child".into(),
+                },
+            ],
+            proc_hides_pids: None,
+        };
+
+        assert_eq!(
+            table.verified_mount(Path::new("/work/project"), 11),
+            Some(Path::new("/work"))
+        );
+        assert_eq!(
+            table.verified_mount(Path::new("/work/child/project"), 12),
+            Some(Path::new("/work/child"))
+        );
+        assert_eq!(table.verified_mount(Path::new("/work/project"), 10), None);
+    }
+
+    #[test]
+    fn verified_mount_ignores_descendants_of_a_covered_parent_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path().join("proc");
+        std::fs::create_dir_all(proc.join("self")).unwrap();
+        std::fs::write(
+            proc.join("self/mountinfo"),
+            concat!(
+                "1 99 8:1 / / rw - ext4 /dev/root rw\n",
+                "10 1 8:2 / /work rw - ext4 /dev/old rw\n",
+                "11 10 8:3 / /work/child rw - ext4 /dev/hidden rw\n",
+                "12 1 8:4 / /work rw - ext4 /dev/visible rw\n",
+            ),
+        )
+        .unwrap();
+        let table = MountTable::read(&Roots {
+            proc,
+            sys: temp.path().join("sys"),
+            etc: temp.path().join("etc"),
+            home: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            table.verified_mount(Path::new("/work/child/project"), 12),
+            Some(Path::new("/work"))
+        );
+        assert_eq!(
+            table.verified_mount(Path::new("/work/child/project"), 11),
+            None
+        );
+    }
+
+    #[test]
+    fn verified_mount_rejects_a_mount_covered_by_an_intermediate_ancestor() {
+        let table = MountTable {
+            mounts: vec![
+                Mount {
+                    id: 1,
+                    parent_id: 0,
+                    path: PathBuf::from("/"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/root".into(),
+                },
+                Mount {
+                    id: 10,
+                    parent_id: 1,
+                    path: PathBuf::from("/a/b/c"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/hidden".into(),
+                },
+                Mount {
+                    id: 11,
+                    parent_id: 1,
+                    path: PathBuf::from("/a/b"),
+                    fs_type: "ext4".into(),
+                    kind: MountKind::Local,
+                    device: "/dev/cover".into(),
+                },
+            ],
+            proc_hides_pids: None,
+        };
+
+        assert_eq!(table.verified_mount(Path::new("/a/b/c/project"), 10), None);
+        assert_eq!(
+            table.verified_mount(Path::new("/a/b/c/project"), 11),
+            Some(Path::new("/a/b"))
+        );
+    }
 }

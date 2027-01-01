@@ -6,7 +6,7 @@ use crate::{
     collect::ollama::LoadedModel,
     model::Status,
     store::Snapshot,
-    view::{clean, fmt_bytes, placement_name, short},
+    view::{clean, fit_tail, fmt_bytes, placement_name, short},
 };
 use ratatui::{
     Frame,
@@ -105,7 +105,8 @@ fn draw_table(f: &mut Frame, area: Rect, s: &Snapshot, models: &[LoadedModel], s
     let context = if width >= 38 { 7 } else { 0 };
     let fixed = [size, 7, quant, context];
     let name = width
-        .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count());
+        .saturating_sub(fixed.iter().sum::<usize>() + fixed.iter().filter(|&&w| w > 0).count())
+        .min(32);
     let cols = [
         Column::text("MODEL", name),
         Column::number("SIZE", size),
@@ -126,8 +127,9 @@ fn draw_table(f: &mut Frame, area: Rect, s: &Snapshot, models: &[LoadedModel], s
         .skip(first)
         .zip(inner.y..inner.bottom())
     {
+        let model_name = fit_tail(&m.name, name);
         let cells = [
-            (m.name.as_str(), Style::default()),
+            (model_name.as_str(), Style::default()),
             (
                 &short(&m.size_bytes, |n| fmt_bytes(*n)),
                 status_style(m.size_bytes.status),

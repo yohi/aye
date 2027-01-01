@@ -3,6 +3,7 @@ pub mod docker;
 pub mod gpu;
 pub mod http;
 pub mod ollama;
+pub mod repository;
 pub mod resources;
 pub mod storage;
 

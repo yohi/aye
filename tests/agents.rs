@@ -461,3 +461,239 @@ fn a_value_of_a_runtime_option_is_not_the_script() {
         assert_eq!(pids(&scan(&f)) == [1], found, "{cmdline:?}");
     }
 }
+
+fn git_fixture(f: &FakeRoot, path: &str, head: &str) {
+    f.write(&format!("{path}/HEAD"), head);
+    std::fs::create_dir_all(f.path(&format!("{path}/objects"))).unwrap();
+    std::fs::create_dir_all(f.path(&format!("{path}/refs"))).unwrap();
+}
+
+fn git_agent(f: &FakeRoot, pid: u32, start: u64, cwd: &str, ns: &'static str) {
+    f.proc(ProcSpec {
+        pid,
+        start,
+        cwd: f.path(cwd),
+        comm: "claude",
+        ns,
+        ..Default::default()
+    });
+    f.link(&format!("proc/{pid}/root"), "/");
+}
+
+fn fixture_mounts(f: &FakeRoot) {
+    let statx_mount_id = |path: &Path| {
+        rustix::fs::statx(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::AtFlags::empty(),
+            rustix::fs::StatxFlags::MNT_ID,
+        )
+        .unwrap()
+        .stx_mnt_id
+    };
+    let fixture = f.path("");
+    let fixture_id = statx_mount_id(&fixture);
+    let proc_id = statx_mount_id(Path::new("/proc"));
+    let mounts = format!(
+        "{fixture_id} 0 0:0 / {} rw - ext4 fixture rw\n\
+         {proc_id} 0 0:5 / /proc rw - proc proc rw\n",
+        fixture.display()
+    );
+    f.write("proc/self/mountinfo", &mounts);
+    f.link("proc/self/root", "/");
+}
+
+#[test]
+fn git_identity_joins_a_linked_worktree_without_joining_same_names_or_namespaces() {
+    let f = FakeRoot::new();
+    fixture_mounts(&f);
+    git_fixture(&f, "home/a/repo/.git", "ref: refs/heads/main\n");
+    git_fixture(&f, "home/b/repo/.git", "ref: refs/heads/other\n");
+    f.write(
+        "home/topic/.git",
+        "gitdir: ../a/repo/.git/worktrees/topic\n",
+    );
+    f.write("home/a/repo/.git/worktrees/topic/commondir", "../..\n");
+    f.write(
+        "home/a/repo/.git/worktrees/topic/gitdir",
+        &format!("{}\n", f.path("home/topic/.git").display()),
+    );
+    f.write(
+        "home/a/repo/.git/worktrees/topic/HEAD",
+        "0123456789abcdef0123456789abcdef01234567\n",
+    );
+    git_agent(&f, 1, 100, "home/a/repo", "mnt:[1]");
+    git_agent(&f, 2, 100, "home/topic", "mnt:[1]");
+    git_agent(&f, 3, 100, "home/b/repo", "mnt:[1]");
+    git_agent(&f, 4, 100, "home/a/repo", "mnt:[2]");
+    let mut agents = scan(&f).agents;
+    agents.sort_by_key(|a| a.pid);
+    let main = agents[0].repository.value.as_ref().unwrap();
+    let linked = agents[1].repository.value.as_ref().unwrap();
+    let other = agents[2].repository.value.as_ref().unwrap();
+    assert_eq!(main.id, linked.id);
+    assert_ne!(
+        main.worktree.as_ref().unwrap().id,
+        linked.worktree.as_ref().unwrap().id
+    );
+    assert_ne!(main.id, other.id);
+    assert_eq!(main.head.label(), "main");
+    assert_eq!(linked.head.label(), "Detached HEAD");
+    assert!(agents[3].repository.value.is_none());
+}
+
+#[test]
+fn split_git_directory_keeps_main_and_linked_repository_roots_equal() {
+    let f = FakeRoot::new();
+    fixture_mounts(&f);
+    git_fixture(&f, "home/metadata/repo", "ref: refs/heads/main\n");
+    f.write("home/a/repo/.git", "gitdir: ../../metadata/repo\n");
+    f.write(
+        "home/topic/.git",
+        "gitdir: ../metadata/repo/worktrees/topic\n",
+    );
+    f.write("home/metadata/repo/worktrees/topic/commondir", "../..\n");
+    f.write(
+        "home/metadata/repo/worktrees/topic/gitdir",
+        &format!("{}\n", f.path("home/topic/.git").display()),
+    );
+    f.write(
+        "home/metadata/repo/worktrees/topic/HEAD",
+        "0123456789abcdef0123456789abcdef01234567\n",
+    );
+    git_agent(&f, 1, 100, "home/a/repo", "mnt:[1]");
+    git_agent(&f, 2, 100, "home/topic", "mnt:[1]");
+
+    let agents = scan(&f).agents;
+    let main = agents[0].repository.value.as_ref().unwrap();
+    let linked = agents[1].repository.value.as_ref().unwrap();
+    assert_eq!(main.id, linked.id);
+    assert_eq!(main.root, linked.root);
+}
+
+#[test]
+fn git_scan_revalidates_branch_changes_and_never_follows_a_replaced_metadata_link() {
+    let f = FakeRoot::new();
+    fixture_mounts(&f);
+    git_fixture(&f, "home/repo/.git", "ref: refs/heads/main\n");
+    git_agent(&f, 1, 100, "home/repo", "mnt:[1]");
+    let mut scanner = AgentScanner::new(f.roots());
+    let mut sample = |ms| scanner.scan(at(ms)).unwrap().agents.remove(0);
+    assert_eq!(sample(0).repository.value.unwrap().head.label(), "main");
+    f.write("home/repo/.git/HEAD", "ref: refs/heads/renamed\n");
+    assert_eq!(
+        sample(2000).repository.value.unwrap().head.label(),
+        "renamed"
+    );
+    f.write("home/secret", "ref: refs/heads/SENTINEL_SECRET\n");
+    f.link("home/repo/.git/HEAD", f.path("home/secret"));
+    assert!(sample(4000).repository.value.is_none());
+    git_agent(&f, 1, 200, "home/repo (deleted)", "mnt:[1]");
+    assert!(sample(6000).repository.value.is_none());
+}
+
+#[test]
+fn git_discovery_stops_at_nested_repositories_and_understands_submodules_and_bare() {
+    let f = FakeRoot::new();
+    fixture_mounts(&f);
+    git_fixture(&f, "home/outer/.git", "ref: refs/heads/main\n");
+    git_fixture(&f, "home/outer/nested/.git", "ref: refs/heads/inner\n");
+    git_fixture(
+        &f,
+        "home/outer/.git/modules/sub",
+        "ref: refs/heads/module\n",
+    );
+    f.write("home/outer/sub/.git", "gitdir: ../.git/modules/sub\n");
+    git_fixture(&f, "home/archive.git", "ref: refs/heads/main\n");
+    f.write("home/plain/file", "");
+    for (pid, cwd) in [
+        (1, "home/outer"),
+        (2, "home/outer/nested"),
+        (3, "home/outer/sub"),
+        (4, "home/archive.git"),
+        (5, "home/plain"),
+    ] {
+        git_agent(&f, pid, 100, cwd, "mnt:[1]");
+    }
+    let mut agents = scan(&f).agents;
+    agents.sort_by_key(|a| a.pid);
+    let repo = |i: usize| agents[i].repository.value.as_ref().unwrap();
+    assert_ne!(repo(0).id, repo(1).id);
+    assert_ne!(repo(0).id, repo(2).id);
+    assert_eq!(repo(2).head.label(), "module");
+    assert!(repo(3).worktree.is_none());
+    assert_eq!(agents[4].repository.status, Status::Unknown);
+}
+
+#[test]
+fn git_references_fail_closed_on_mounts_and_unreadable_or_malformed_metadata() {
+    let f = FakeRoot::new();
+    fixture_mounts(&f);
+    git_fixture(&f, "home/path/.git", "ref: refs/heads/main\n");
+    git_agent(&f, 1, 100, "home/path", "mnt:[1]");
+    f.deny("home/path/.git/HEAD");
+    let a = scan(&f).agents.remove(0);
+    assert_eq!(a.repository.reason, Some(reason::PERMISSION));
+
+    f.link("home/alias/.git", f.path("home/path/.git"));
+    git_agent(&f, 1, 100, "home/alias", "mnt:[1]");
+    assert!(scan(&f).agents.remove(0).repository.value.is_none());
+
+    git_fixture(&f, "home/target", "ref: refs/heads/main\n");
+    f.write("home/path/.git/commondir", "../../target\n");
+    git_agent(&f, 1, 100, "home/path", "mnt:[1]");
+    assert!(scan(&f).agents.remove(0).repository.value.is_none());
+
+    let path = f.path("home/target");
+    f.write(
+        "home/redirect/.git",
+        &format!("gitdir: {}\n", path.display()),
+    );
+    git_agent(&f, 1, 100, "home/redirect", "mnt:[1]");
+    let mounts = std::fs::read_to_string(f.path("proc/self/mountinfo")).unwrap();
+    for kind in ["nfs4", "autofs", "fuseblk", "unrecognized"] {
+        f.write(
+            "proc/self/mountinfo",
+            &format!(
+                "{mounts}\n99999 1 0:99 / {} rw - {kind} x rw\n",
+                path.display()
+            ),
+        );
+        let agent = scan(&f).agents.remove(0);
+        assert_eq!(agent.repository.reason, Some(reason::UNVERIFIED), "{kind}");
+    }
+}
+
+#[test]
+fn git_cache_shares_verified_cwd_and_refreshes_at_expiry_and_after_pid_reuse() {
+    let f = FakeRoot::new();
+    fixture_mounts(&f);
+    git_fixture(&f, "home/first/.git", "ref: refs/heads/main\n");
+    git_fixture(&f, "home/next/.git", "ref: refs/heads/next\n");
+    for pid in [1, 2] {
+        git_agent(&f, pid, 100, "home/first", "mnt:[1]");
+    }
+    let mut scanner = AgentScanner::new(f.roots());
+    let first = scanner.scan(at(0)).unwrap().agents;
+    let original = first[0].repository.value.as_ref().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        original,
+        first[1].repository.value.as_ref().unwrap()
+    ));
+    let second = scanner.scan(at(2000)).unwrap().agents;
+    assert!(std::sync::Arc::ptr_eq(
+        original,
+        second[0].repository.value.as_ref().unwrap()
+    ));
+    git_agent(&f, 1, 300, "home/next", "mnt:[1]");
+    let mut next = scanner.scan(at(10_000)).unwrap().agents;
+    next.sort_by_key(|a| a.pid);
+    assert_eq!(
+        next[0].repository.value.as_ref().unwrap().head.label(),
+        "next"
+    );
+    assert!(!std::sync::Arc::ptr_eq(
+        original,
+        next[1].repository.value.as_ref().unwrap()
+    ));
+}

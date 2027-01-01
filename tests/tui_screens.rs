@@ -1,5 +1,13 @@
 mod support;
-use aye::{collect::agents::AgentList, model::*, tui::app::*};
+use aye::{
+    collect::{
+        agents::{AgentKind, AgentList, Environment},
+        repository::{DirectoryId, Head, Repository, Worktree, WorktreeId},
+        resources::{CpuTopology, CpuUsage, LogicalCpu},
+    },
+    model::*,
+    tui::app::*,
+};
 use ratatui::crossterm::event::{KeyCode::*, KeyEvent, KeyEventKind, KeyModifiers};
 use support::*;
 
@@ -9,6 +17,344 @@ fn on(screen: Screen) -> App {
         ..Default::default()
     }
 }
+
+#[test]
+fn system_reports_topology_and_resources_scroll_to_high_cpu_ids() {
+    let mut s = snapshot();
+    s.architecture = Observed::ok("aarch64".into(), "uname", at(0));
+    s.topology = Observed::ok(
+        CpuTopology {
+            physical_cores: 20,
+            packages: Some(2),
+            threads_per_core: 1..=2,
+            hybrid_cores: Some((8, 12)),
+        },
+        "sysfs",
+        at(0),
+    );
+    let measured = CpuUsage {
+        busy: 64.0,
+        user: 50.0,
+        system: 14.0,
+        idle: 35.0,
+        iowait: 1.0,
+    };
+    s.logical_cpus = Observed::ok(
+        (0..72)
+            .map(|id| LogicalCpu {
+                id,
+                usage: if id == 1 {
+                    Observed::pending("proc/stat")
+                } else {
+                    Observed::ok(measured, "proc/stat", at(0))
+                },
+            })
+            .collect(),
+        "proc/stat",
+        at(0),
+    );
+    has(
+        &show(&on(Screen::System), &s, 120, 40),
+        &[
+            "aarch64",
+            "Physical cores: 20",
+            "Logical CPUs: 72",
+            "CPU packages: 2",
+            "1–2",
+            "P / E cores: 8 / 12",
+            "Buffers:",
+        ],
+    );
+    let mut app = on(Screen::Resources);
+    app.terminal_width = 80;
+    app.terminal_height = 24;
+    has(
+        &show(&app, &s, 80, 24),
+        &["Per-core CPU Usage", "CPU 00", "64%", "Pending"],
+    );
+    press(&mut app, &s, &[Down; 28]);
+    has(&show(&app, &s, 80, 24), &["CPU 71"]);
+    press(&mut app, &s, &[Down; 40]);
+    has(&show(&app, &s, 80, 24), &["Swap", "Cache:"]);
+}
+
+#[test]
+fn repository_and_worktree_modes_keep_verified_groups_separate_and_open_details() {
+    let mut s = snapshot();
+    let list = &mut s.agents.value.as_mut().unwrap().agents;
+    list.truncate(3);
+    for (index, agent) in list.iter_mut().enumerate() {
+        let repo = if index < 2 { 10 } else { 20 };
+        let id = |inode| DirectoryId {
+            mount: 1,
+            major: 8,
+            minor: 2,
+            inode,
+        };
+        let root = format!("/code/{index}/a-very-long-worktree-name-with-a-tail");
+        agent.cpu_percent = Observed::ok(40.0, "proc", at(0));
+        agent.environment = Environment::Host;
+        agent.container_id = None;
+        agent.repository = Observed::ok(
+            Repository {
+                id: id(repo),
+                root: format!("/code/{repo}/same-repo-name").into(),
+                git_dir: format!("{root}/.git").into(),
+                common_dir: format!("/code/{repo}/same-repo-name/.git").into(),
+                head: if index == 1 {
+                    Head::Detached
+                } else {
+                    Head::Branch("feature/long-branch-name-that-can-be-read-in-details".into())
+                },
+                worktree: Some(Worktree {
+                    id: WorktreeId {
+                        root: id(100 + index as u64),
+                        git_dir: id(200 + index as u64),
+                    },
+                    root: root.into(),
+                }),
+            }
+            .into(),
+            "git metadata",
+            at(0),
+        );
+    }
+    let mut app = on(Screen::Agents);
+    press(&mut app, &s, &[Char('v'), Char('v')]);
+    let repos = show(&app, &s, 120, 40);
+    assert_eq!(
+        repos
+            .lines()
+            .filter(|line| line.contains("same-repo-name"))
+            .count(),
+        2,
+        "{repos}"
+    );
+    has(&repos, &["80%", "40%", "WORKTREES"]);
+    press(&mut app, &s, &[Down, Enter]);
+    has(
+        &show(&app, &s, 120, 40),
+        &[
+            "Repository Details",
+            "/code/10/same-repo-name",
+            "Detached HEAD",
+        ],
+    );
+    press(&mut app, &s, &[Esc, Char('v')]);
+    let trees = show(&app, &s, 120, 40);
+    has(&trees, &["Worktrees", "Detached HEAD", "BRANCH"]);
+    press(
+        &mut app,
+        &s,
+        &[
+            Char('/'),
+            Char('d'),
+            Char('e'),
+            Char('t'),
+            Char('a'),
+            Char('c'),
+            Enter,
+        ],
+    );
+    assert_eq!(show(&app, &s, 120, 40).matches("40%").count(), 1);
+}
+
+#[test]
+fn repository_rows_keep_distinct_ids_visible_at_narrow_widths() {
+    let mut s = snapshot();
+    let agents = &mut s.agents.value.as_mut().unwrap().agents;
+    agents.truncate(2);
+    for (index, agent) in agents.iter_mut().enumerate() {
+        let id = DirectoryId {
+            mount: 0x1234_abcd,
+            major: 8,
+            minor: 2,
+            inode: 0x1234_5678_9abc_def0 + index as u64,
+        };
+        agent.cpu_percent = Observed::ok(40.0, "proc", at(0));
+        agent.rss_bytes = Observed::ok(64 << 20, "proc", at(0));
+        agent.environment = Environment::Host;
+        agent.repository = Observed::ok(
+            Repository {
+                id,
+                root: format!("/code/{index}/same-repo-name").into(),
+                git_dir: format!("/code/{index}/same-repo-name/.git").into(),
+                common_dir: format!("/code/{index}/same-repo-name/.git").into(),
+                head: Head::Branch("main".into()),
+                worktree: Some(Worktree {
+                    id: WorktreeId {
+                        root: DirectoryId {
+                            inode: 0x9876_5432_1000_0000 + index as u64,
+                            ..id
+                        },
+                        git_dir: DirectoryId {
+                            inode: 0x8765_4321_0000_0000 + index as u64,
+                            ..id
+                        },
+                    },
+                    root: format!("/code/{index}/same-worktree-name").into(),
+                }),
+            }
+            .into(),
+            "git metadata",
+            at(0),
+        );
+    }
+
+    let mut app = on(Screen::Agents);
+    press(&mut app, &s, &[Char('v'), Char('v')]);
+    let repositories = show(&app, &s, 80, 24);
+    let labels: Vec<_> = repositories
+        .lines()
+        .filter(|line| line.contains("40%"))
+        .filter_map(|line| line.split("│ ").nth(1)?.split_whitespace().next())
+        .collect();
+    assert_eq!(labels.len(), 2, "{repositories}");
+    assert_ne!(labels[0], labels[1], "{repositories}");
+
+    press(&mut app, &s, &[Char('s')]);
+    let sorted = show(&app, &s, 80, 24);
+    has(&sorted, &["#1", "#2"]);
+    app.filter = "claude".into();
+    let filtered = show(&app, &s, 80, 24);
+    has(&filtered, &["#2"]);
+    assert!(!filtered.contains("#1"), "{filtered}");
+}
+
+#[test]
+fn worktree_branch_column_does_not_show_agent_kinds_for_unverified_or_bare_rows() {
+    let mut s = snapshot();
+    let agents = &mut s.agents.value.as_mut().unwrap().agents;
+    agents.truncate(3);
+    for (index, agent) in agents.iter_mut().enumerate() {
+        agent.cpu_percent = Observed::ok(40.0, "proc", at(0));
+        agent.environment = Environment::Host;
+        agent.kind = match index {
+            0 => AgentKind::Opencode,
+            1 => AgentKind::Claude,
+            _ => AgentKind::Codex,
+        };
+    }
+    let id = DirectoryId {
+        mount: 1,
+        major: 8,
+        minor: 2,
+        inode: 100,
+    };
+    agents[0].repository = Observed::ok(
+        Repository {
+            id,
+            root: "/code/known/same-repo-name".into(),
+            git_dir: "/code/known/same-repo-name/.git".into(),
+            common_dir: "/code/known/same-repo-name/.git".into(),
+            head: Head::Branch("feature/known-branch".into()),
+            worktree: Some(Worktree {
+                id: WorktreeId {
+                    root: DirectoryId { inode: 101, ..id },
+                    git_dir: DirectoryId { inode: 102, ..id },
+                },
+                root: "/code/known/shared-worktree-name".into(),
+            }),
+        }
+        .into(),
+        "git metadata",
+        at(0),
+    );
+    agents[1].repository = Observed::unavailable("git metadata", reason::PERMISSION);
+    agents[2].repository = Observed::ok(
+        Repository {
+            id: DirectoryId { inode: 200, ..id },
+            root: "/code/bare/same-repo-name".into(),
+            git_dir: "/code/bare/.git".into(),
+            common_dir: "/code/bare/.git".into(),
+            head: Head::Branch("must-not-display".into()),
+            worktree: None,
+        }
+        .into(),
+        "git metadata",
+        at(0),
+    );
+    let detail = (agents[1].pid, agents[1].start_ticks);
+
+    let mut app = on(Screen::Agents);
+    press(&mut app, &s, &[Char('v'), Char('v')]);
+    let projects = show(&app, &s, 120, 40);
+    has(&projects, &["AGENT TYPES", "opencode", "claude", "codex"]);
+
+    press(&mut app, &s, &[Char('v')]);
+    let worktrees = show(&app, &s, 120, 40);
+    has(
+        &worktrees,
+        &["BRANCH", "feature/known-branch", "Unknown #", "Bare #"],
+    );
+    for line in worktrees
+        .lines()
+        .filter(|line| line.contains("Unknown #") || line.contains("Bare #"))
+    {
+        assert!(
+            !line.contains("opencode") && !line.contains("claude") && !line.contains("codex"),
+            "{line}"
+        );
+    }
+    app.detail = Some(detail);
+    has(&show(&app, &s, 120, 40), &["Agent Details: claude"]);
+}
+
+#[test]
+fn group_details_show_head_disagreement_for_worktrees_and_repositories() {
+    let mut s = snapshot();
+    let agents = &mut s.agents.value.as_mut().unwrap().agents;
+    agents.truncate(2);
+    let id = DirectoryId {
+        mount: 1,
+        major: 8,
+        minor: 2,
+        inode: 100,
+    };
+    for (index, agent) in agents.iter_mut().enumerate() {
+        agent.environment = Environment::Host;
+        agent.repository = Observed::ok(
+            Repository {
+                id,
+                root: "/code/repo".into(),
+                git_dir: "/code/repo/.git".into(),
+                common_dir: "/code/repo/.git".into(),
+                head: Head::Branch(if index == 0 { "main" } else { "feature" }.into()),
+                worktree: Some(Worktree {
+                    id: WorktreeId {
+                        root: DirectoryId { inode: 101, ..id },
+                        git_dir: DirectoryId { inode: 102, ..id },
+                    },
+                    root: "/code/repo".into(),
+                }),
+            }
+            .into(),
+            "git metadata",
+            at(0),
+        );
+    }
+
+    let mut worktree_app = on(Screen::Agents);
+    press(&mut worktree_app, &s, &[Char('v'), Char('v'), Char('v')]);
+    has(&show(&worktree_app, &s, 120, 40), &["Changed during scan"]);
+    press(&mut worktree_app, &s, &[Down, Enter]);
+    has(
+        &show(&worktree_app, &s, 120, 40),
+        &["Worktree Details", "Changed during scan"],
+    );
+
+    let mut repository_app = on(Screen::Agents);
+    press(
+        &mut repository_app,
+        &s,
+        &[Char('v'), Char('v'), Down, Enter],
+    );
+    has(
+        &show(&repository_app, &s, 120, 40),
+        &["Repository Details", "Changed during scan"],
+    );
+}
+
 fn has(t: &str, wants: &[&str]) {
     for w in wants {
         assert!(t.contains(w), "{w}\n{t}");
@@ -182,6 +528,19 @@ fn llm_details_track_the_selected_model_beside_runtime_information() {
 }
 
 #[test]
+fn model_list_names_keep_their_suffix_when_the_column_is_truncated() {
+    let mut s = snapshot();
+    let name = "registry/team/very-long-model-name-with-tag-v7";
+    s.ollama.value.as_mut().unwrap()[0].name = name.into();
+    let text = show(&on(Screen::Llms), &s, 160, 50);
+    let row = text
+        .lines()
+        .find(|line| line.contains("registry/team"))
+        .expect("model table row");
+    assert!(row.contains("tag-v7"), "{row}");
+}
+
+#[test]
 fn every_screen_draws_at_every_size() {
     let s = snapshot();
     for sc in [
@@ -254,7 +613,7 @@ fn agents_cycle_views_sorts_and_filter_without_merging_projects() {
     has(&text, &["2101", "2102", "Docker"]);
     assert!(!text.contains("lab-g"), "{text}");
 
-    press(&mut app, &s, &[Char('v'), Char('v'), Char('v')]);
+    press(&mut app, &s, &[Char('v'), Char('v'), Char('v'), Char('v')]);
     assert_eq!(app.agent_view, AgentView::Agent);
 
     press(&mut app, &s, &[Char('s')]);
@@ -332,7 +691,10 @@ fn system_and_resources_show_measured_and_unsupported_values() {
     let mut app = on(Screen::Resources);
     app.terminal_width = 80;
     app.terminal_height = 24;
-    has(&show(&app, &s, 80, 24), &["12%", "58% used", "Unsupported"]);
+    has(
+        &show(&app, &s, 80, 24),
+        &["12%", "58% used", "Per-core CPU Usage", "Pending"],
+    );
     press(&mut app, &s, &[Down; 30]);
     has(
         &show(&app, &s, 80, 24),
@@ -368,13 +730,39 @@ fn system_and_resources_show_sections_tables_and_graph_ranges() {
             "window → now · 10s avg",
             "Memory Usage",
             "Available: 25G",
-            "Cache: Unsupported",
+            "Cache: 272M",
             "Swap",
             "Load Average",
             "/nas",
             "GPU",
         ],
     );
+}
+
+#[test]
+fn medium_resources_gives_load_average_a_full_row_without_changing_other_widths() {
+    let s = snapshot();
+    let medium = show(&on(Screen::Resources), &s, 79, 40);
+    assert!(
+        medium.contains("1.92  2.10  1.88"),
+        "medium layout clipped load average values:\n{medium}"
+    );
+    assert!(
+        medium.contains("Swap") && medium.contains("1.0/8.0G"),
+        "{medium}"
+    );
+    for width in [60, 79] {
+        let short = show(&on(Screen::Resources), &s, width, 24);
+        assert!(
+            short.contains("1.92  2.10  1.88"),
+            "width {width}:\n{short}"
+        );
+    }
+
+    let narrow = show(&on(Screen::Resources), &s, 59, 40);
+    assert!(narrow.contains("Load Average"));
+    let wide = show(&on(Screen::Resources), &s, 80, 24);
+    assert!(wide.contains("Swap / Load Average"));
 }
 
 #[test]
@@ -423,7 +811,11 @@ fn system_storage_header_and_rows_share_order_at_wide_and_narrow_widths() {
         ["/nas", "nfs4", "unsup", "unsup", "unsup", "unsup"]
     );
 
-    let narrow = show(&on(Screen::System), &s, 40, 36);
+    let mut narrow_app = on(Screen::System);
+    narrow_app.terminal_width = 40;
+    narrow_app.terminal_height = 36;
+    press(&mut narrow_app, &s, &[Down; 8]);
+    let narrow = show(&narrow_app, &s, 40, 36);
     let narrow_header = narrow
         .lines()
         .find(|line| line.contains("TOTAL"))

@@ -1,5 +1,5 @@
 use super::{
-    agents::{self, Entry},
+    agents::{self, Entry, GroupKey},
     body_height, overview, resources,
 };
 use crate::{
@@ -19,6 +19,7 @@ pub enum AgentView {
     Agent,
     Process,
     Project,
+    Worktree,
     Container,
 }
 
@@ -27,7 +28,8 @@ impl AgentView {
         match self {
             Self::Agent => Self::Process,
             Self::Process => Self::Project,
-            Self::Project => Self::Container,
+            Self::Project => Self::Worktree,
+            Self::Worktree => Self::Container,
             Self::Container => Self::Agent,
         }
     }
@@ -85,6 +87,7 @@ pub enum Target {
     Agent((u32, u64)),
     /// コンテナID
     Container(String),
+    Group(GroupKey),
     /// モデル名
     Model(String),
 }
@@ -100,6 +103,7 @@ pub struct App {
     pub expanded: BTreeSet<String>,
     /// 詳細を開いたAgentの(pid, start_ticks)
     pub detail: Option<(u32, u64)>,
+    pub group_detail: Option<GroupKey>,
     /// 端末の行数。行で送る画面が、末尾より先へ進まないために使う。0は不明
     pub terminal_height: u16,
     /// 端末の幅。Overviewの高さを求めるために使う。0は不明で、縦積みとみなす
@@ -154,6 +158,8 @@ impl App {
             }
             KeyCode::Char('v') if self.screen == Screen::Agents => {
                 self.agent_view = self.agent_view.next();
+                self.detail = None;
+                self.group_detail = None;
                 self.deselect();
             }
             KeyCode::Char('s') if self.screen == Screen::Agents => {
@@ -193,6 +199,13 @@ impl App {
             self.detail = None;
             self.deselect();
         }
+        if self
+            .group_detail
+            .is_some_and(|key| agents::find_group(s, key).is_none())
+        {
+            self.group_detail = None;
+            self.deselect();
+        }
         // 行を選ぶ画面と行で送る画面が入れ替わったら、selectedの意味が変わるので引き継がない
         if self.scrolls_lines(s) == self.target.is_some() {
             self.deselect();
@@ -211,6 +224,7 @@ impl App {
     fn go(&mut self, screen: Screen) {
         self.screen = screen;
         self.detail = None;
+        self.group_detail = None;
         self.deselect();
     }
 
@@ -233,9 +247,13 @@ impl App {
 
     /// 詳細は閉じて元の行に戻る。それ以外はOverviewへ
     fn back(&mut self, s: &Snapshot) {
-        match self.detail.take() {
-            Some(key) => {
-                let target = Target::Agent(key);
+        let opened = self
+            .detail
+            .take()
+            .map(Target::Agent)
+            .or_else(|| self.group_detail.take().map(Target::Group));
+        match opened {
+            Some(target) => {
                 let index = self.rows(s).iter().position(|row| *row == target);
                 self.select(s, index);
             }
@@ -246,6 +264,7 @@ impl App {
     /// 選択行が無く、↑↓で内容を1行ずつ送る
     fn scrolls_lines(&self, s: &Snapshot) -> bool {
         self.detail.is_some()
+            || self.group_detail.is_some()
             || match self.screen {
                 Screen::System | Screen::Resources => true,
                 Screen::Overview => self.rows(s).is_empty(),
@@ -275,6 +294,10 @@ impl App {
                 self.detail = Some(key);
                 self.deselect();
             }
+            (Screen::Agents, Target::Group(key)) => {
+                self.group_detail = Some(key);
+                self.deselect();
+            }
             _ => {}
         }
     }
@@ -300,7 +323,8 @@ impl App {
             .iter()
             .map(|entry| match entry {
                 Entry::Top(row) => top(row),
-                Entry::Child(a) => agent(a),
+                Entry::Child(a) | Entry::Unknown(a) => agent(a),
+                Entry::Group(group) => Target::Group(group.key),
             })
             .collect(),
             Screen::Llms => models.collect(),
@@ -318,14 +342,17 @@ impl App {
             !s.alerts.is_empty(),
         );
         let area = Rect::new(0, 0, self.terminal_width, height);
-        let lines = match (detail, self.screen) {
-            (Some(agent), _) => agents::detail_page(area, s, agent).height(),
-            (None, Screen::System) => resources::system_page(area, s).height(),
-            (None, Screen::Resources) => {
+        let group = self.group_detail.and_then(|key| agents::find_group(s, key));
+        let [_, detail_area] = agents::detail_regions(area, detail.is_some() || group.is_some());
+        let lines = match (detail, group, self.screen) {
+            (Some(agent), _, _) => agents::detail_page(detail_area, s, agent).height(),
+            (_, Some(group), _) => agents::group_page(detail_area, &group).height(),
+            (_, _, Screen::System) => resources::system_page(area, s).height(),
+            (_, _, Screen::Resources) => {
                 resources::resources_page(area, s, &Default::default(), 0).height()
             }
-            (None, Screen::Overview) => overview::content_height(s, self.terminal_width),
-            (None, Screen::Agents | Screen::Llms) => 0,
+            (_, _, Screen::Overview) => overview::content_height(s, self.terminal_width),
+            (_, _, Screen::Agents | Screen::Llms) => 0,
         };
         lines.saturating_sub(usize::from(height).max(1))
     }
