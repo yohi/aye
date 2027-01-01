@@ -385,9 +385,19 @@ fn doctor_text(s: &Snapshot) -> String {
                 |g| &g.dedicated_memory_used,
             )
             + &inner_note(
+                "dedicated memory total",
+                s.gpus.value.as_deref().unwrap_or_default(),
+                |g| &g.dedicated_memory_total,
+            )
+            + &inner_note(
                 "shared memory",
                 s.gpus.value.as_deref().unwrap_or_default(),
                 |g| &g.shared_memory_used,
+            )
+            + &inner_note(
+                "shared memory total",
+                s.gpus.value.as_deref().unwrap_or_default(),
+                |g| &g.shared_memory_total,
             )
             + &inner_note(
                 "runtime power",

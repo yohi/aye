@@ -94,16 +94,50 @@ fn accelerator_panels_show_npu_usage_memory_and_power_state() {
         "sysfs",
         at(0),
     );
+    let gpu = &mut s.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = Observed::ok(4096, "sysfs", at(0));
+    gpu.dedicated_memory_total = Observed::ok(8192, "sysfs", at(0));
+    gpu.shared_memory_used = Observed::ok(1024, "sysfs", at(0));
+    gpu.shared_memory_total = Observed::ok(4096, "sysfs", at(0));
     let overview = show(&on(Screen::Overview), &s, 160, 50);
     let system = show(&on(Screen::System), &s, 160, 50);
     let resources = show(&on(Screen::Resources), &s, 160, 50);
-    assert!(overview.contains("NPU") && overview.contains("12%"));
-    assert!(system.contains("Intel NPU (AD1D)") && system.contains("suspended"));
+    let overview_npu = overview
+        .lines()
+        .find(|line| line.contains("NPU"))
+        .expect("Overview should have an NPU row");
+    assert!(overview_npu.contains("12%"), "{overview_npu}");
+    let system_lines: Vec<_> = system.lines().collect();
+    let system_npu_index = system_lines
+        .iter()
+        .position(|line| line.contains("NPU status:"))
+        .expect("System should have an NPU status row");
+    let system_npu = system_lines[system_npu_index..=system_npu_index + 1].join("\n");
     assert!(
-        resources.contains("Intel NPU (AD1D)")
-            && resources.contains("12%")
-            && resources.contains("4K")
-            && resources.contains("suspended")
+        system_npu.contains("12%") && system_npu.contains("suspended"),
+        "{system_npu}"
+    );
+    let resources_lines: Vec<_> = resources.lines().collect();
+    let resources_npu_index = resources_lines
+        .iter()
+        .position(|line| line.contains("NPU status:"))
+        .expect("Resources should have an NPU status row");
+    let resources_npu = resources_lines[resources_npu_index..=resources_npu_index + 1].join("\n");
+    assert!(
+        resources_npu.contains("12%")
+            && resources_npu.contains("4K")
+            && resources_npu.contains("suspended"),
+        "{resources_npu}"
+    );
+    let resources_memory_index = resources_lines
+        .iter()
+        .position(|line| line.contains("Memory:"))
+        .expect("Resources should have a GPU memory row");
+    let resources_memory =
+        resources_lines[resources_memory_index..=resources_memory_index + 2].join("\n");
+    assert!(
+        resources_memory.contains("VRAM 4K / 8K") && resources_memory.contains("Shared 1K / 4K"),
+        "{resources_memory}"
     );
 }
 

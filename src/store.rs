@@ -421,7 +421,14 @@ impl Collector<ResourceContext> {
             let host = mounts.and_then(|mounts| read_host(roots, mounts, &probe_link));
             let gpus = mounts.and_then(|mounts| read_gpus(roots, now, mounts, &probe_link));
             let npus = mounts.and_then(|mounts| {
-                read_npus(roots, now, mounts, &probe_link, &mut context.npu_sampler)
+                read_npus(
+                    roots,
+                    now,
+                    &mut || config.clock.now(),
+                    mounts,
+                    &probe_link,
+                    &mut context.npu_sampler,
+                )
             });
             Box::new(move |state| {
                 let (s, h) = (&mut state.snapshot, &mut state.history);

@@ -209,6 +209,18 @@ fn doctor_counts_inner_failures_without_paths() {
             && gpus.contains("shared memory not ok: 1 of 1"),
         "{gpus}"
     );
+    let mut totals_only = s.clone();
+    let gpu = &mut totals_only.gpus.value.as_mut().unwrap()[0];
+    gpu.dedicated_memory_used = Observed::ok(1, "sysfs", at(0));
+    gpu.shared_memory_used = Observed::ok(1, "sysfs", at(0));
+    gpu.dedicated_memory_total = Observed::unavailable("sysfs", reason::PERMISSION);
+    gpu.shared_memory_total = Observed::unavailable("sysfs", reason::PERMISSION);
+    let gpus = doctor(&totals_only, "gpus");
+    assert!(
+        gpus.contains("dedicated memory total not ok: 1 of 1")
+            && gpus.contains("shared memory total not ok: 1 of 1"),
+        "{gpus}"
+    );
     let list = s.filesystems.value.as_mut().unwrap();
     for f in list.iter_mut() {
         f.mount = "/SENTINEL_SECRET".into();

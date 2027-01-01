@@ -94,6 +94,7 @@ impl NpuSampler {
 pub fn read_npus(
     r: &Roots,
     now: Stamp,
+    counter_stamp: &mut impl FnMut() -> Stamp,
     mounts: &MountTable,
     probe: Probe<'_>,
     sampler: &mut NpuSampler,
@@ -137,7 +138,7 @@ pub fn read_npus(
             }
         };
         let key = device.to_string_lossy().into_owned();
-        match read_npu(&device, &resolve, now, sampler) {
+        match read_npu(&device, &resolve, now, counter_stamp, sampler) {
             Ok(npu) => {
                 let identity = npu.pci_address.clone().unwrap_or(key);
                 if keys.insert(identity) {
@@ -187,6 +188,7 @@ fn read_npu(
     device: &Path,
     resolve: &Resolve<'_>,
     now: Stamp,
+    counter_stamp: &mut impl FnMut() -> Stamp,
     sampler: &mut NpuSampler,
 ) -> Result<Npu, Failure> {
     let read = |file: &str| resolve(&device.join(file)).and_then(|path| read_small(&path, 4096));
@@ -216,16 +218,17 @@ fn read_npu(
         .clone()
         .unwrap_or_else(|| device.to_string_lossy().into_owned());
     let usage_percent = if driver.as_deref() == Some("intel_vpu") {
+        let counter_at = counter_stamp();
         match read("npu_busy_time_us")
             .map_err(unsupported_if_missing)
             .and_then(|text| parse_u64(&text))
         {
-            Ok(busy) => match sampler.observe(&key, busy, now) {
-                Ok(Some(percent)) => Observed::ok(percent, "sysfs/ivpu", now),
+            Ok(busy) => match sampler.observe(&key, busy, counter_at) {
+                Ok(Some(percent)) => Observed::ok(percent, "sysfs/ivpu", counter_at),
                 Ok(None) => Observed::pending("sysfs/ivpu"),
-                Err(error) => Observed::from_result(Err(error), "sysfs/ivpu", now),
+                Err(error) => Observed::from_result(Err(error), "sysfs/ivpu", counter_at),
             },
-            Err(error) => Observed::from_result(Err(error), "sysfs/ivpu", now),
+            Err(error) => Observed::from_result(Err(error), "sysfs/ivpu", counter_at),
         }
     } else {
         Observed::unsupported("sysfs/ivpu", reason::NOT_SUPPORTED)

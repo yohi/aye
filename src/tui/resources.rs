@@ -1,6 +1,6 @@
 use super::widgets::{
-    Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, WIDE, bar, field, history_plot,
-    missing, status_style, status_word, table_header, table_row, used_of, worded,
+    Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, WIDE, bar, field, field_wrapped,
+    history_plot, missing, status_style, status_word, table_header, table_row, used_of, worded,
 };
 use crate::{
     collect::{resources::Memory, storage::Filesystem},
@@ -342,10 +342,10 @@ fn gpu(s: &Snapshot, width: u16) -> Panel {
                             worded(&g.runtime_power_state, |state| state.clone())
                         ),
                     ));
-                    lines.push(field("Memory:", memory));
+                    lines.extend(field_wrapped("Memory:", memory, width));
                 } else {
                     lines.push(field("Usage:", worded(&g.usage_percent, percent)));
-                    lines.push(field("Memory:", memory));
+                    lines.extend(field_wrapped("Memory:", memory, width));
                     lines.push(field(
                         "Power:",
                         worded(&g.runtime_power_state, |state| state.clone()),
@@ -372,7 +372,7 @@ fn gpu(s: &Snapshot, width: u16) -> Panel {
                         npu.driver.as_deref().unwrap_or("driver unknown")
                     ),
                 ));
-                lines.push(field(
+                lines.extend(field_wrapped(
                     "NPU status:",
                     format!(
                         "{} · Mem {} · PM {}",
@@ -380,6 +380,7 @@ fn gpu(s: &Snapshot, width: u16) -> Panel {
                         worded(&npu.memory_bytes, |bytes| fmt_bytes(*bytes)),
                         worded(&npu.runtime_power_state, |state| state.clone())
                     ),
+                    width,
                 ));
             }
         }

@@ -10,6 +10,15 @@ use std::{
 };
 use support::*;
 
+fn read_npus_at(
+    roots: &Roots,
+    now: Stamp,
+    mounts: &MountTable,
+    sampler: &mut NpuSampler,
+) -> Result<Vec<Npu>, Failure> {
+    read_npus(roots, now, &mut || now, mounts, &probe_link, sampler)
+}
+
 #[test]
 fn cpu_uses_delta_and_does_not_double_count_guest() {
     let f = FakeRoot::new();
@@ -346,7 +355,7 @@ fn intel_npu_is_detected_and_busy_time_is_delta_sampled() {
     let mounts = MountTable::read(&roots).unwrap();
     let mut sampler = NpuSampler::default();
 
-    let first = read_npus(&roots, at(0), &mounts, &probe_link, &mut sampler).unwrap();
+    let first = read_npus_at(&roots, at(0), &mounts, &mut sampler).unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].driver.as_deref(), Some("intel_vpu"));
     assert_eq!(first[0].pci_address.as_deref(), Some("0000:00:0b.0"));
@@ -358,18 +367,18 @@ fn intel_npu_is_detected_and_busy_time_is_delta_sampled() {
     );
 
     f.write(&format!("{pci}/npu_busy_time_us"), "3000\n");
-    let second = read_npus(&roots, at(2_000), &mounts, &probe_link, &mut sampler).unwrap();
+    let second = read_npus_at(&roots, at(2_000), &mounts, &mut sampler).unwrap();
     assert_eq!(second[0].usage_percent.value, Some(0.1));
 
     f.write(&format!("{pci}/npu_busy_time_us"), "2000\n");
-    let reset = read_npus(&roots, at(4_000), &mounts, &probe_link, &mut sampler).unwrap();
+    let reset = read_npus_at(&roots, at(4_000), &mounts, &mut sampler).unwrap();
     assert_eq!(reset[0].usage_percent.status, Status::Pending);
     f.write(&format!("{pci}/npu_busy_time_us"), "4000\n");
-    let resumed = read_npus(&roots, at(6_000), &mounts, &probe_link, &mut sampler).unwrap();
+    let resumed = read_npus_at(&roots, at(6_000), &mounts, &mut sampler).unwrap();
     assert_eq!(resumed[0].usage_percent.value, Some(0.1));
 
     f.write(&format!("{pci}/npu_busy_time_us"), "6000\n");
-    let after_suspend = read_npus(
+    let after_suspend = read_npus_at(
         &roots,
         Stamp {
             boot_ms: 18_000,
@@ -377,14 +386,13 @@ fn intel_npu_is_detected_and_busy_time_is_delta_sampled() {
             unix_ms: 1_018_000,
         },
         &mounts,
-        &probe_link,
         &mut sampler,
     )
     .unwrap();
     assert_eq!(after_suspend[0].usage_percent.status, Status::Pending);
 
     f.write(&format!("{pci}/npu_busy_time_us"), "8000\n");
-    let resumed = read_npus(
+    let resumed = read_npus_at(
         &roots,
         Stamp {
             boot_ms: 20_000,
@@ -392,14 +400,13 @@ fn intel_npu_is_detected_and_busy_time_is_delta_sampled() {
             unix_ms: 1_020_000,
         },
         &mounts,
-        &probe_link,
         &mut sampler,
     )
     .unwrap();
     assert_eq!(resumed[0].usage_percent.value, Some(0.1));
 
     f.write(&format!("{pci}/npu_busy_time_us"), "2018000\n");
-    let invalid = read_npus(
+    let invalid = read_npus_at(
         &roots,
         Stamp {
             boot_ms: 22_000,
@@ -407,15 +414,42 @@ fn intel_npu_is_detected_and_busy_time_is_delta_sampled() {
             unix_ms: 1_022_000,
         },
         &mounts,
-        &probe_link,
         &mut sampler,
     )
     .unwrap();
     assert_eq!(invalid[0].usage_percent.status, Status::Unavailable);
     assert_eq!(invalid[0].usage_percent.reason, Some(reason::INVALID));
     f.write(&format!("{pci}/npu_busy_time_us"), "2028000\n");
-    let gap = read_npus(&roots, at(32_000), &mounts, &probe_link, &mut sampler).unwrap();
+    let gap = read_npus_at(&roots, at(32_000), &mounts, &mut sampler).unwrap();
     assert_eq!(gap[0].usage_percent.status, Status::Pending);
+}
+
+#[test]
+fn intel_npu_usage_uses_monotonic_elapsed_time_across_suspend() {
+    let f = FakeRoot::new();
+    add_intel_npu(&f, 0, "0000:00:0b.0");
+    let roots = f.roots();
+    let mounts = MountTable::read(&roots).unwrap();
+    let mut sampler = NpuSampler::default();
+    let first = Stamp {
+        boot_ms: 10_000,
+        monotonic_ms: 10_000,
+        unix_ms: 1_010_000,
+    };
+    read_npus_at(&roots, first, &mounts, &mut sampler).unwrap();
+
+    f.write(
+        "sys/devices/pci0000:00/0000:00:0b.0/npu_busy_time_us",
+        "3000\n",
+    );
+    let second = Stamp {
+        boot_ms: 14_000,
+        monotonic_ms: 12_000,
+        unix_ms: 1_014_000,
+    };
+    let npus = read_npus_at(&roots, second, &mounts, &mut sampler).unwrap();
+
+    assert_eq!(npus[0].usage_percent.value, Some(0.1));
 }
 
 #[test]
@@ -428,14 +462,8 @@ fn npu_enumeration_does_not_count_unrelated_class_entries_as_devices() {
     let roots = f.roots();
     let mounts = MountTable::read(&roots).unwrap();
 
-    let npus = read_npus(
-        &roots,
-        at(0),
-        &mounts,
-        &probe_link,
-        &mut NpuSampler::default(),
-    )
-    .expect("one valid NPU among unrelated class entries");
+    let npus = read_npus_at(&roots, at(0), &mounts, &mut NpuSampler::default())
+        .expect("one valid NPU among unrelated class entries");
     assert_eq!(npus.len(), 1);
     assert_eq!(npus[0].pci_address.as_deref(), Some("0000:00:0b.0"));
 }
@@ -449,13 +477,7 @@ fn npu_device_limit_accepts_sixteen_and_rejects_seventeen_devices() {
         }
         let roots = f.roots();
         let mounts = MountTable::read(&roots).unwrap();
-        let result = read_npus(
-            &roots,
-            at(0),
-            &mounts,
-            &probe_link,
-            &mut NpuSampler::default(),
-        );
+        let result = read_npus_at(&roots, at(0), &mounts, &mut NpuSampler::default());
 
         if device_count == 16 {
             assert_eq!(result.unwrap().len(), 16);
@@ -486,14 +508,7 @@ fn npu_paths_on_unsafe_mounts_are_never_touched() {
     let roots = f.roots();
     let mounts = MountTable::read(&roots).unwrap();
     assert_eq!(
-        read_npus(
-            &roots,
-            at(0),
-            &mounts,
-            &probe_link,
-            &mut NpuSampler::default()
-        )
-        .unwrap_err(),
+        read_npus_at(&roots, at(0), &mounts, &mut NpuSampler::default()).unwrap_err(),
         Failure::Definite(reason::UNVERIFIED)
     );
 }
@@ -525,13 +540,7 @@ fn npu_list_is_not_successful_when_an_accel_entry_cannot_be_identified() {
     let mounts = MountTable::read(&roots).unwrap();
 
     assert_eq!(
-        read_npus(
-            &roots,
-            at(0),
-            &mounts,
-            &probe_link,
-            &mut NpuSampler::default()
-        ),
+        read_npus_at(&roots, at(0), &mounts, &mut NpuSampler::default()),
         Err(Failure::Definite(reason::INCOMPLETE))
     );
 }
