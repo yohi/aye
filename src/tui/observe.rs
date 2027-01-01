@@ -1,7 +1,7 @@
 //! Disk, network, pressure, thermal, power and frequency panels.
 
 use super::widgets::{
-    Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, WARN, field, field_wrapped, missing,
+    Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, field, field_wrapped, missing,
     scaled_plot, status_style, table_header, table_row, worded,
 };
 use crate::{
@@ -133,51 +133,6 @@ fn packed(parts: Vec<String>, separator: &str, width: usize) -> Vec<String> {
             }
             _ => lines.push(part),
         }
-    }
-    lines
-}
-
-/// Warns only against the threshold each package sensor itself publishes.
-pub(super) fn temperature_warning(s: &Snapshot) -> Vec<Line<'static>> {
-    let packages: Vec<_> = s
-        .thermal
-        .value
-        .iter()
-        .flat_map(|t| &t.temps)
-        .filter(|t| t.role == TempRole::CpuPackage)
-        .collect();
-    let mut lines = Vec::new();
-    for sensor in &packages {
-        let Some(value) = sensor
-            .celsius
-            .value
-            .filter(|_| sensor.celsius.status == Status::Ok)
-        else {
-            continue;
-        };
-        let Some(limit) = sensor.high.or(sensor.critical.map(|c| c - 10.0)) else {
-            continue;
-        };
-        if value < limit {
-            continue;
-        }
-        let critical = sensor
-            .critical
-            .map_or_else(String::new, |c| format!(", critical {}", fmt_celsius(&c)));
-        // Several packages look alike without their labels.
-        let which = sensor
-            .label
-            .as_deref()
-            .filter(|_| packages.len() > 1)
-            .map_or_else(String::new, |l| format!(" · {}", clean(l)));
-        lines.push(Line::styled(
-            format!(
-                "! CPU package {}{which} (sensor high {}{critical})",
-                fmt_celsius(&value),
-                fmt_celsius(&limit)
-            ),
-            WARN,
-        ));
     }
     lines
 }

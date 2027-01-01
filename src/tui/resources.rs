@@ -1,14 +1,19 @@
 use super::observe;
 use super::widgets::{
-    Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, WIDE, bar, field, field_wrapped,
-    history_plot, missing, status_style, status_word, table_header, table_row, used_of, worded,
+    ACCENT, Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, STANDARD, WARN, WIDE, bar, field,
+    field_wrapped, history_plot, missing, rest, severity_style, status_style, status_word,
+    table_header, table_row, used_of, worded,
 };
 use crate::{
-    collect::{resources::Memory, storage::Filesystem},
+    collect::{
+        resources::Memory,
+        storage::{Filesystem, MountStat},
+    },
     history::History,
     model::{Observed, Status},
+    notices::{NoticeKind, NoticeTarget},
     store::Snapshot,
-    view::{fit_head, fit_tail, fmt_bytes, fmt_duration, percent, short},
+    view::{active_warnings, fit_head, fit_tail, fmt_bytes, fmt_duration, percent, short},
 };
 use ratatui::{
     layout::Rect,
@@ -154,8 +159,10 @@ pub(super) fn resources_page(area: Rect, s: &Snapshot, h: &History, boot_ms: u64
         page.row([3, 1], |[storage_width, gpu_width]| {
             [storage(s, storage_width, true), gpu(s, gpu_width)]
         });
+        page.row([1], |[w]| [filesystems(s, w)]);
     } else {
         page.row([1], |[w]| [storage(s, w, true)]);
+        page.row([1], |[w]| [filesystems(s, w)]);
         page.row([1], |[w]| [gpu(s, w)]);
     }
     observe::device_tables(&mut page, s);
@@ -412,6 +419,134 @@ fn memory_pair(used: &Observed<u64>, total: &Observed<u64>) -> String {
         }
         (None, _) if used.status == Status::Unsupported => "Unsupported".into(),
         (None, _) => status_word(used.status).to_string(),
+    }
+}
+
+/// Capacity and inodes of local filesystems and tmpfs. The state words come from
+/// the notices of the store; OK needs both values to be measured now.
+fn filesystems(s: &Snapshot, width: u16) -> Panel {
+    const TITLE: &str = "Filesystems & Inodes";
+    let Some(list) = &s.mounts.value else {
+        return Panel::new(
+            TITLE,
+            vec![Line::styled(
+                missing(&s.mounts),
+                status_style(s.mounts.status),
+            )],
+        );
+    };
+    let kind = if width >= 44 { 7 } else { 0 };
+    let state = if width >= 60 { 22 } else { 11 };
+    let mount = rest(width, &[kind, 5, 6, state]).min(34);
+    let columns = [
+        Column::text("MOUNT", mount),
+        Column::text("TYPE", kind),
+        Column::number("CAP", 5),
+        Column::number("INODES", 6),
+        Column::text("STATE", state),
+    ];
+    let mut lines = vec![table_header(&columns)];
+    let mut details = Vec::new();
+    for m in list {
+        let (text, style) = mount_state(s, m);
+        lines.push(table_row(
+            &columns,
+            [
+                (fit_tail(&m.mount, mount).as_str(), Style::default()),
+                (m.fs_type.as_str(), DIM),
+                (
+                    &short(&m.capacity, |u| percent(&u.percent)),
+                    status_style(m.capacity.status),
+                ),
+                (
+                    &short(&m.inodes, |i| percent(&i.percent)),
+                    status_style(m.inodes.status),
+                ),
+                (&text, style),
+            ],
+        ));
+        details.extend(field_wrapped("Mount:", m.mount.clone(), width));
+        let capacity = match &m.capacity.value {
+            Some(_) => worded(&m.capacity, |u| {
+                format!("{} of {} used", fmt_bytes(u.used), fmt_bytes(u.total))
+            }),
+            None => missing(&m.capacity),
+        };
+        let limit = if m.is_tmpfs { " (tmpfs limit)" } else { "" };
+        details.extend(field_wrapped(
+            "  Capacity:",
+            format!("{capacity}{limit}"),
+            width,
+        ));
+        let inodes = match &m.inodes.value {
+            Some(_) => worded(&m.inodes, |i| {
+                format!(
+                    "{} used, {} available, {} total",
+                    i.used, i.available, i.total
+                )
+            }),
+            None => missing(&m.inodes),
+        };
+        details.extend(field_wrapped("  Inodes:", inodes, width));
+    }
+    if list.is_empty() {
+        lines.push(Line::styled("No filesystems observed", DIM));
+    }
+    if s.mounts_truncated {
+        lines.push(Line::styled("More tmpfs mounts exist (64 listed)", WARN));
+    }
+    lines.extend(field_wrapped(
+        "tmpfs:",
+        "size is a limit, not reserved RAM; not added to totals".into(),
+        width,
+    ));
+    lines.extend(details);
+    Panel::new(observed_title(TITLE, &s.mounts), lines)
+}
+
+fn mount_state(s: &Snapshot, m: &MountStat) -> (String, Style) {
+    let mut words = Vec::new();
+    let mut worst = None;
+    for n in active_warnings(&s.notices) {
+        let NoticeTarget::Filesystem { mount, device } = &n.target else {
+            continue;
+        };
+        if (mount, device) != (&m.mount, &m.device) {
+            continue;
+        }
+        let level = n.severity.label();
+        words.push(match n.kind {
+            NoticeKind::StorageCapacity => format!("CAP {level}"),
+            NoticeKind::InodeExhausted => "INODE FULL".into(),
+            _ => format!("INODE {level}"),
+        });
+        worst = worst.max(Some(n.severity));
+    }
+    let mut unmeasured = None;
+    for (name, status) in [("CAP", m.capacity.status), ("INODE", m.inodes.status)] {
+        if status != Status::Ok {
+            words.push(format!("{name} {}", state_word(status)));
+            unmeasured.get_or_insert(status);
+        }
+    }
+    if words.is_empty() {
+        return ("OK".into(), ACCENT);
+    }
+    let style = worst.map_or_else(
+        || status_style(unmeasured.unwrap_or(Status::Ok)),
+        severity_style,
+    );
+    (words.join(", "), style)
+}
+
+/// Short enough for the STATE column
+fn state_word(status: Status) -> &'static str {
+    match status {
+        Status::Unsupported => "unsup",
+        Status::Unavailable => "n/a",
+        Status::Stale => "stale",
+        Status::Pending => "...",
+        Status::Unknown | Status::Ok => "?",
     }
 }
 

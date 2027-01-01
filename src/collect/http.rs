@@ -52,7 +52,7 @@ impl<'a> Deadline<'a> {
 }
 pub fn get(ep: &Endpoint, api: Api, deadline: &Deadline<'_>) -> Result<Vec<u8>, Failure> {
     let path = match api {
-        Api::DockerContainers => "/containers/json",
+        Api::DockerContainers => "/containers/json?all=1",
         Api::OllamaPs => "/api/ps",
     };
     // HTTP/1.0は、途中切断を見分けられない応答を招くため使わない

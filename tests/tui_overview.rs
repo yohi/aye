@@ -7,7 +7,7 @@ use aye::{
 use ratatui::crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers};
 use support::*;
 
-const ALERT: &str = "! opencode 1234567: 100% CPU, cwd deleted";
+const ALERT: &str = "! WARN opencode 1234567: high CPU (+1 more)";
 
 #[test]
 fn overview_dashboard_groups_panels_by_purpose() {
@@ -22,8 +22,8 @@ fn overview_dashboard_groups_panels_by_purpose() {
         };
         assert_eq!(row("CPU (host)"), row("Storage (root)"), "{text}");
         assert_eq!(row("AI Agents"), row("Top Agents (by CPU)"), "{text}");
-        assert_eq!(row("Loaded LLMs"), row("Alerts"), "{text}");
-        assert!(row("CPU (host)") < row("AI Agents") && row("AI Agents") < row("Alerts"));
+        assert_eq!(row("Loaded LLMs"), row("Alerts ("), "{text}");
+        assert!(row("CPU (host)") < row("AI Agents") && row("AI Agents") < row("Alerts ("));
     }
 }
 

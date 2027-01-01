@@ -4,6 +4,7 @@ pub mod clock;
 pub mod collect;
 pub mod history;
 pub mod model;
+pub mod notices;
 pub mod store;
 pub mod tui;
 pub mod view;

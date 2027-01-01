@@ -4,6 +4,7 @@ use aye::{
     collect::observe::{cpufreq::*, disk::*, net::*, power::*, psi::*, sensors::*},
     history::History,
     model::*,
+    notices::NoticeBook,
     store::*,
     tui::app::*,
 };
@@ -224,13 +225,25 @@ fn missing_and_partial_observations_are_words_not_zero() {
     assert!(!t.contains("Read 0B/s"), "{t}");
 }
 
+/// What the store does when the sensors are collected
+fn evaluate(s: &mut Snapshot) {
+    let mut book = NoticeBook::default();
+    book.thermal(&s.thermal, at(0));
+    s.notices = book.list();
+}
+
 #[test]
 fn overview_warns_only_from_the_sensor_threshold() {
     let mut s = observed();
     s.alerts.clear();
-    assert!(!show(&App::default(), &s, 160, 50).contains("CPU package 64"));
+    evaluate(&mut s);
+    assert!(!show(&App::default(), &s, 160, 50).contains("CPU temperature 64"));
     s.thermal.value.as_mut().unwrap().temps[0].celsius = ok(86.0);
-    has(&show(&App::default(), &s, 160, 50), &["! CPU package 86°C"]);
+    evaluate(&mut s);
+    has(
+        &show(&App::default(), &s, 160, 50),
+        &["! WARN CPU temperature 86°C"],
+    );
 }
 
 #[test]
@@ -401,7 +414,11 @@ fn every_cpu_package_is_checked_against_its_own_threshold() {
     second.celsius = ok(80.0);
     second.high = Some(75.0);
     temps.push(second);
+    evaluate(&mut s);
     let t = show(&App::default(), &s, 160, 50);
-    has(&t, &["! CPU package 80°C", "Package id 1", "high 75°C"]);
-    assert!(!t.contains("! CPU package 84"), "{t}");
+    has(
+        &t,
+        &["! WARN CPU temperature 80°C", "Package id 1", ">= 75°C"],
+    );
+    assert!(!t.contains("CPU temperature 84"), "{t}");
 }

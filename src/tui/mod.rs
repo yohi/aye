@@ -1,18 +1,25 @@
 mod agents;
 pub mod app;
 mod llms;
+mod network;
 mod observe;
 mod overview;
+mod projects;
 mod resources;
+mod services;
 pub mod widgets;
+
+pub use network::{NetView, NoticeSort};
+pub use projects::ProjectSort;
+pub use services::ServiceSort;
 
 use crate::{
     clock::Stamp,
     history::History,
     store::{Snapshot, Store},
-    view::{alert_line, fit_head},
+    view::{fit_head, pinned_notice},
 };
-use app::{Action, App, Screen};
+use app::{Action, App, Screen, Target};
 use chrono::{DateTime, Local};
 use ratatui::{
     DefaultTerminal, Frame, Terminal,
@@ -23,7 +30,7 @@ use ratatui::{
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     },
-    layout::{Alignment, Constraint, Layout},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
@@ -45,7 +52,7 @@ use std::{
     },
     time::Duration,
 };
-use widgets::{ACCENT, DIM, SELECTED, WARN};
+use widgets::{ACCENT, DIM, Page, SELECTED, WARN, severity_style};
 
 const MIN_WIDTH: u16 = 24;
 const MIN_HEIGHT: u16 = 6;
@@ -63,16 +70,47 @@ mod tests {
     }
 }
 
-fn chrome_rows(width: u16, height: u16, screen: Screen, has_alert: bool) -> (u16, u16, u16) {
+fn chrome_rows(width: u16, height: u16, has_alert: bool) -> (u16, u16, u16) {
     let tabs = u16::from(width >= 64);
     let help = u16::from(height >= 8);
-    let pinned_alert = screen != Screen::Overview || width < 76 || height < 24;
-    (tabs, help, u16::from(has_alert && pinned_alert))
+    (tabs, help, u16::from(has_alert))
 }
 
-fn body_height(width: u16, height: u16, screen: Screen, has_alert: bool) -> u16 {
-    let (tabs, help, alert) = chrome_rows(width, height, screen, has_alert);
+fn body_height(width: u16, height: u16, has_alert: bool) -> u16 {
+    let (tabs, help, alert) = chrome_rows(width, height, has_alert);
     height.saturating_sub(1 + tabs + help + alert)
+}
+
+/// Number key, name, and the short label for narrow terminals
+const TABS: [(Screen, &str, &str); 8] = [
+    (Screen::Overview, "Overview", "Over"),
+    (Screen::System, "System", "Sys"),
+    (Screen::Resources, "Resources", "Res"),
+    (Screen::Agents, "Agents", "Agents"),
+    (Screen::Llms, "LLMs", "LLMs"),
+    (Screen::Services, "Services", "Svc"),
+    (Screen::Projects, "Projects", "Proj"),
+    (Screen::Network, "Network & Alerts", "Net"),
+];
+
+/// Width of the tabs with their full names
+const FULL_TABS_WIDTH: u16 = 97;
+
+/// The details opened on a list screen, also previewed below its list
+fn item_page(
+    area: Rect,
+    s: &Snapshot,
+    h: &History,
+    boot_ms: u64,
+    screen: Screen,
+    target: &Target,
+) -> Option<Page> {
+    match screen {
+        Screen::Services => services::detail_page(area, s, target),
+        Screen::Projects => projects::detail_page(area, s, target),
+        Screen::Network => network::detail_page(area, s, h, boot_ms, target),
+        _ => None,
+    }
 }
 
 /// clockは表示用のHH:MM:SS、nowは推移の右端
@@ -82,8 +120,9 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
         f.render_widget("Terminal too small", area);
         return;
     }
+    let pinned = pinned_notice(&s.notices);
     let (tabs_height, help_height, alert_height) =
-        chrome_rows(area.width, area.height, app.screen, !s.alerts.is_empty());
+        chrome_rows(area.width, area.height, pinned.is_some());
     let [title_row, tabs_row, body, help_row, alert_row] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(tabs_height),
@@ -92,28 +131,29 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
         Constraint::Length(alert_height),
     ])
     .areas(area);
+    let (_, name, short) = TABS
+        .into_iter()
+        .find(|(screen, ..)| *screen == app.screen)
+        .expect("every screen has a tab");
     let name = match app.screen {
-        Screen::Overview => "Overview",
         Screen::System => "System Info",
         Screen::Resources => "Resource Usage",
         Screen::Agents => "AI Agents",
-        Screen::Llms => "LLMs",
+        _ => name,
     };
     let [title, right] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(CLOCK_WIDTH)]).areas(title_row);
     let room = usize::from(title.width.saturating_sub(1));
     let label = if tabs_height == 0 {
         if help_height == 0 {
-            let short = match app.screen {
-                Screen::Overview => "O",
-                Screen::System => "Sys",
-                Screen::Resources => "Res",
-                Screen::Agents => "Agents",
-                Screen::Llms => "LLMs",
+            let short = if app.screen == Screen::Overview {
+                "O"
+            } else {
+                short
             };
-            format!("Aye {short} 1-5 j/k Enter q")
+            format!("Aye {short} 1-8 j/k Enter q")
         } else {
-            format!("Aye  {name}  1 2 3 4 5")
+            format!("Aye  {name}  1 2 3 4 5 6 7 8")
         }
     } else {
         format!("Aye v{}  ·  System & AI Monitor", env!("CARGO_PKG_VERSION"))
@@ -136,16 +176,12 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
         .alignment(Alignment::Right),
         right,
     );
-    let tabs = [
-        (Screen::Overview, "1 Overview"),
-        (Screen::System, "2 System"),
-        (Screen::Resources, "3 Resources"),
-        (Screen::Agents, "4 Agents"),
-        (Screen::Llms, "5 LLMs"),
-    ];
-    let tabs: Vec<Span<'static>> = tabs
+    let full = area.width >= FULL_TABS_WIDTH;
+    let tabs: Vec<Span<'static>> = TABS
         .into_iter()
-        .map(|(screen, label)| {
+        .zip(1..)
+        .map(|((screen, name, short), key)| {
+            let label = format!("{key} {}", if full { name } else { short });
             if screen == app.screen {
                 Span::styled(format!("[{label}]"), SELECTED)
             } else {
@@ -157,28 +193,40 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
         f.render_widget(Paragraph::new(Line::from(tabs)), tabs_row);
     }
     if help_height > 0 {
-        let guide = if app.screen == Screen::Agents && app.filtering {
+        let guide = if app.filtering {
             "Type to filter  Enter Apply  Esc Clear"
-        } else if app.screen == Screen::Agents
-            && (app.detail.is_some() || app.group_detail.is_some())
-        {
+        } else if app.detail.is_some() || app.group_detail.is_some() || app.open.is_some() {
             "↑↓ j/k Scroll details  Esc Back  q Quit"
-        } else if app.screen == Screen::Agents {
-            "v View  s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Back  q Quit"
-        } else if matches!(app.screen, Screen::System | Screen::Resources) {
-            "Tab / 1-5 Switch  ↑↓ j/k Scroll  Esc Overview  q Quit"
-        } else if app.screen == Screen::Llms {
-            "Tab / 1-5 Switch  ↑↓ j/k Select model  Esc Overview  q Quit"
         } else {
-            "Tab / 1-5 Switch  ↑↓ j/k Select  Enter Open  q Quit"
+            match app.screen {
+                Screen::Agents => {
+                    "v View  s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Back  q Quit"
+                }
+                Screen::System | Screen::Resources => {
+                    "Tab / 1-8 Switch  ↑↓ j/k Scroll  Esc Overview  q Quit"
+                }
+                Screen::Llms => "Tab / 1-8 Switch  ↑↓ j/k Select model  Esc Overview  q Quit",
+                Screen::Services => {
+                    "s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Back  q Quit"
+                }
+                Screen::Projects => "s Sort  ↑↓ j/k Select  Enter Details  Esc Back  q Quit",
+                Screen::Network if app.net_view == NetView::Alerts => {
+                    "v View  s Sort  / Filter  ↑↓ j/k Select  Enter Details  q Quit"
+                }
+                Screen::Network => "v View  ↑↓ j/k Select  Enter Details  Esc Back  q Quit",
+                Screen::Overview => "Tab / 1-8 Switch  ↑↓ j/k Select  Enter Open  q Quit",
+            }
         };
         f.render_widget(Paragraph::new(guide).style(DIM), help_row);
     }
     if alert_height > 0
-        && let Some(alert) = alert_line(&s.alerts)
+        && let Some((severity, alert)) = pinned
     {
         let alert = fit_head(&alert, usize::from(alert_row.width));
-        f.render_widget(Paragraph::new(alert).style(WARN), alert_row);
+        f.render_widget(
+            Paragraph::new(alert).style(severity_style(severity)),
+            alert_row,
+        );
     }
     let top = app.selected.unwrap_or_default();
     match app.screen {
@@ -189,6 +237,18 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
         }
         Screen::Agents => agents::draw(f, body, s, app),
         Screen::Llms => llms::draw(f, body, s, app.selected),
+        Screen::Services | Screen::Projects | Screen::Network => {
+            let opened = app
+                .open
+                .as_ref()
+                .and_then(|target| item_page(body, s, h, now.boot_ms, app.screen, target));
+            match (opened, app.screen) {
+                (Some(page), _) => page.draw(f.buffer_mut(), top),
+                (None, Screen::Services) => services::draw(f, body, s, h, app, now.boot_ms),
+                (None, Screen::Projects) => projects::draw(f, body, s, h, app, now.boot_ms),
+                (None, _) => network::draw(f, body, s, h, app, now.boot_ms),
+            }
+        }
     }
 }
 

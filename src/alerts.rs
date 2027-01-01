@@ -5,8 +5,8 @@ use crate::{
 use serde::Serialize;
 use std::{cmp::Reverse, collections::HashMap};
 
-const HIGH_CPU_PERCENT: f64 = 90.0;
-const SUSTAINED_MS: u64 = 300_000;
+pub(crate) const HIGH_CPU_PERCENT: f64 = 90.0;
+pub(crate) const SUSTAINED_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Alert {
@@ -45,13 +45,18 @@ impl CpuWatch {
         *self = Self::default();
     }
 
+    /// How long high CPU has been seen without interruption, up to the last sample
+    pub fn sustained_ms(&self, a: &Agent, boot_ms: u64) -> Option<u64> {
+        // 続いたと言えるのは、最後に計測した時点まで
+        let measured_until = self.last_boot_ms.filter(|_| self.is_fresh(boot_ms))?;
+        let since = *self.since.get(&(a.pid, a.start_ticks))?;
+        Some(measured_until.saturating_sub(since))
+    }
+
     /// 重い順
     pub fn alerts(&self, agents: &[Agent], boot_ms: u64) -> Vec<Alert> {
-        // 続いたと言えるのは、最後に計測した時点まで
-        let measured_until = self.last_boot_ms.filter(|_| self.is_fresh(boot_ms));
         let sustained = |a: &Agent| {
-            let since = *self.since.get(&(a.pid, a.start_ticks))?;
-            (measured_until?.saturating_sub(since) >= SUSTAINED_MS)
+            (self.sustained_ms(a, boot_ms)? >= SUSTAINED_MS)
                 .then_some(a.cpu_percent.value)
                 .flatten()
         };

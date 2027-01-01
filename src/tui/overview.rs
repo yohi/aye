@@ -1,17 +1,19 @@
-use super::observe;
 use super::widgets::{
     Column, DIM, GRAPH, MEMORY_GRAPH, STANDARD, WARN, WIDE, bar, columns, field, history_plot,
-    list_row, missing, panel, status_style, status_word, table_header, table_row, used_of, worded,
+    list_row, missing, panel, severity_style, status_style, status_word, table_header, table_row,
+    used_of, worded,
 };
+use super::{agents, observe};
 use crate::{
     clock::Stamp,
-    collect::{agents::AgentKind, ollama::LoadedModel, storage::DiskUsage},
+    collect::{agents::AgentKind, docker::Health, ollama::LoadedModel, storage::DiskUsage},
     history::History,
     model::{Observed, Status, reason},
+    notices::{NoticeKind, NoticeState, NoticeTarget, Severity},
     store::Snapshot,
     view::{
-        Row, agent_count, agent_rows, alert_line, fit_head, fit_tail, fmt_bytes, no_agents_message,
-        percent, project_name, short,
+        Row, active_warnings, agent_count, agent_rows, fit_head, fit_tail, fmt_bytes,
+        no_agents_message, notice_line, percent, project_name, short,
     },
 };
 use ratatui::{
@@ -22,6 +24,7 @@ use ratatui::{
     text::Line,
     widgets::{Paragraph, Widget, Wrap},
 };
+use std::collections::BTreeSet;
 use unicode_width::UnicodeWidthStr;
 
 struct Dashboard<'a> {
@@ -36,10 +39,14 @@ struct Dashboard<'a> {
     pair: bool,
     four_tiles: bool,
     strip: Vec<Line<'static>>,
+    /// Containers, repositories and warnings in a few lines
+    brief: Vec<Line<'static>>,
+    /// Shown first, unless the body is too short to spare the lines
+    brief_first: bool,
 }
 
 impl<'a> Dashboard<'a> {
-    fn new(s: &'a Snapshot, width: u16) -> Self {
+    fn new(s: &'a Snapshot, width: u16, body: u16) -> Self {
         let rows = agent_rows(s);
         let models = s.ollama.value.as_deref().unwrap_or_default();
         let summary = agent_summary(s);
@@ -69,6 +76,8 @@ impl<'a> Dashboard<'a> {
             pair: width >= 76,
             four_tiles: width >= STANDARD,
             strip: observe::summary(s, width),
+            brief: brief(s, width),
+            brief_first: body >= 16,
         }
     }
 
@@ -93,7 +102,8 @@ impl<'a> Dashboard<'a> {
     }
 
     fn height(&self) -> u16 {
-        self.tiles_height()
+        self.brief.len() as u16
+            + self.tiles_height()
             + self.strip.len() as u16
             + self.bands(self.summary_height(), self.top_height)
             + self.bands(self.model_height, self.alert_height)
@@ -112,8 +122,8 @@ fn visible_lines(count: usize, limit: usize) -> u16 {
     (count.max(1).min(limit) + usize::from(count > limit)) as u16
 }
 
-pub(super) fn content_height(s: &Snapshot, width: u16) -> usize {
-    usize::from(Dashboard::new(s, width).height())
+pub(super) fn content_height(s: &Snapshot, width: u16, body: u16) -> usize {
+    usize::from(Dashboard::new(s, width, body).height())
 }
 
 pub(super) fn draw(
@@ -124,16 +134,26 @@ pub(super) fn draw(
     selected: Option<usize>,
     now: Stamp,
 ) {
-    let board = Dashboard::new(s, area.width);
+    let board = Dashboard::new(s, area.width, area.height);
     let height = board.height();
     let mut buf = Buffer::empty(Rect::new(0, 0, area.width, height));
-    let [tiles, strip, middle, bottom] = Layout::vertical([
+    let lines = board.brief.len() as u16;
+    let (first, later) = if board.brief_first {
+        (lines, 0)
+    } else {
+        (0, lines)
+    };
+    let [head, tiles, strip, middle, tail, bottom] = Layout::vertical([
+        Constraint::Length(first),
         Constraint::Length(board.tiles_height()),
         Constraint::Length(board.strip.len() as u16),
         Constraint::Length(board.bands(board.summary_height(), board.top_height)),
+        Constraint::Length(later),
         Constraint::Fill(1),
     ])
     .areas(buf.area);
+    let place = if board.brief_first { head } else { tail };
+    Paragraph::new(board.brief.clone()).render(place, &mut buf);
     let tiles = if board.four_tiles {
         columns(tiles, [1; 4])
     } else {
@@ -169,13 +189,9 @@ pub(super) fn draw(
     let shown = usize::from(alerts.height);
     let mut messages = board.alerts;
     if messages.is_empty() {
+        let unknown = s.notices.iter().any(|n| n.state == NoticeState::Unknown);
         messages.push(Line::styled(
-            if s.agents.status == Status::Ok
-                && s.agents
-                    .value
-                    .as_ref()
-                    .is_some_and(|list| list.is_complete())
-            {
+            if all_sources_observed(s) && !unknown {
                 "No active alerts"
             } else {
                 "No alerts from available data"
@@ -362,25 +378,91 @@ fn agent_summary(s: &Snapshot) -> Vec<Line<'static>> {
 }
 
 fn alerts(s: &Snapshot) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let root = root_usage(s);
-    if let (Status::Ok, Some(usage)) = (root.status, root.value)
-        && usage.percent >= super::widgets::DISK_WARN_PERCENT
-    {
-        let (_, style) = bar(usage.percent, 0);
-        lines.push(Line::styled(
+    active_warnings(&s.notices)
+        .map(|n| Line::styled(notice_line(n), severity_style(n.severity)))
+        .collect()
+}
+
+fn brief(s: &Snapshot, width: u16) -> Vec<Line<'static>> {
+    let containers = match &s.containers.value {
+        Some(list) => {
+            let running = list.iter().filter(|c| c.state == "running").count();
+            let unhealthy = list
+                .iter()
+                .filter(|c| c.health == Health::Unhealthy)
+                .count();
+            let partial = if s.containers_truncated { "+" } else { "" };
+            let stale = if s.containers.status == Status::Stale {
+                " Stale"
+            } else {
+                ""
+            };
+            format!("Containers {running}{partial} run, {unhealthy}{partial} unhealthy{stale}")
+        }
+        None => format!("Containers {}", status_word(s.containers.status)),
+    };
+    let repositories = match &s.agents.value {
+        Some(list) => {
+            let mut repos = BTreeSet::new();
+            let mut trees = BTreeSet::new();
+            for repo in list.agents.iter().filter_map(agents::verified) {
+                repos.insert(repo.id);
+                trees.extend(repo.worktree.as_ref().map(|t| (repo.id, t.id)));
+            }
+            let partial = if list.is_complete() { "" } else { "+" };
             format!(
-                "! Root storage {:.0}% (warn ≥80%, high ≥90%)",
-                usage.percent
-            ),
-            style,
-        ));
+                "Active repos {}{partial}, worktrees {}{partial}",
+                repos.len(),
+                trees.len()
+            )
+        }
+        None => format!("Active repos {}", status_word(s.agents.status)),
+    };
+    let count = |severity| {
+        active_warnings(&s.notices)
+            .filter(|n| n.severity == severity)
+            .count()
+    };
+    // A count over sources that were not all observed is not the whole count
+    let partial = if all_sources_observed(s) { "" } else { "+?" };
+    let warnings = format!(
+        "Warnings {}{partial} crit, {}{partial} warn",
+        count(Severity::Critical),
+        count(Severity::Warning)
+    );
+    let stale = active_warnings(&s.notices)
+        .filter(|n| n.kind == NoticeKind::StaleAgent)
+        .count();
+    let stale = format!("Stale agents {stale}{partial}");
+    // The number of lines must not change with an unknown (0) width, so pairs
+    // are joined only when there is certainly room for them
+    let mut lines = Vec::new();
+    for (first, second) in [(warnings, stale), (containers, repositories)] {
+        if width >= 64 {
+            lines.push(format!("{first} · {second}"));
+        } else {
+            lines.extend([first, second]);
+        }
     }
-    lines.extend(observe::temperature_warning(s));
-    lines.extend(s.alerts.iter().filter_map(|alert| {
-        alert_line(std::slice::from_ref(alert)).map(|text| Line::styled(text, WARN))
-    }));
+    let storage =
+        active_warnings(&s.notices).find(|n| matches!(n.target, NoticeTarget::Filesystem { .. }));
+    if let Some(n) = storage {
+        lines.push(format!("Storage {} {}", n.severity.label(), n.summary));
+    }
     lines
+        .into_iter()
+        .map(|line| Line::raw(fit_head(&line, usize::from(width))))
+        .collect()
+}
+
+/// Filesystems and agents, which every host can observe, were both read
+fn all_sources_observed(s: &Snapshot) -> bool {
+    s.mounts.status == Status::Ok
+        && s.agents.status == Status::Ok
+        && s.agents
+            .value
+            .as_ref()
+            .is_some_and(|list| list.is_complete())
 }
 
 fn draw_top_agents(

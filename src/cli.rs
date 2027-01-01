@@ -1,6 +1,6 @@
 use crate::{
     collect::{
-        agents::{Agent, AgentKind, AgentList},
+        agents::{Agent, AgentKind, AgentList, LinkState},
         observe::{
             power::package_power,
             sensors::{TempRole, Thermal},
@@ -8,6 +8,7 @@ use crate::{
         ollama::LoadedModel,
     },
     model::{Observed, Status, reason},
+    notices::NoticeState,
     store::{Config, Snapshot, Store},
     tui,
     view::{
@@ -497,6 +498,22 @@ fn doctor_text(s: &Snapshot) -> String {
             }),
         ),
         doctor_line("container_names", &s.container_names),
+        doctor_line("containers", &s.containers)
+            + if s.containers_truncated {
+                "  list truncated"
+            } else {
+                ""
+            },
+        doctor_line("inodes", &s.mounts)
+            + &inner_note(
+                "inodes",
+                s.mounts.value.as_deref().unwrap_or_default(),
+                |m| &m.inodes,
+            ),
+        doctor_line("tmpfs", &s.mounts) + &tmpfs_note(s),
+        doctor_line("agent_state", &s.agents) + &agent_state_note(s.agents.value.as_ref()),
+        doctor_line("process_tree", &s.agents) + &process_tree_note(s.agents.value.as_ref()),
+        notices_line(s),
         doctor_line("ollama", &s.ollama),
         doctor_line("cloud_llm", &s.cloud_llm),
     ]
@@ -632,6 +649,72 @@ fn agents_note(list: Option<&AgentList>) -> String {
     .map(AgentKind::name)
     .join(", ");
     format!("{partial}  supported: {supported}")
+}
+
+fn tmpfs_note(s: &Snapshot) -> String {
+    let Some(mounts) = &s.mounts.value else {
+        return String::new();
+    };
+    let tmpfs: Vec<_> = mounts.iter().filter(|m| m.is_tmpfs).collect();
+    let truncated = if s.mounts_truncated {
+        " (truncated)"
+    } else {
+        ""
+    };
+    format!("  {} mounts{truncated}", tmpfs.len())
+        + &inner_note("capacity", &tmpfs, |m| &m.capacity)
+}
+
+fn agent_state_note(list: Option<&AgentList>) -> String {
+    let Some(list) = list else {
+        return String::new();
+    };
+    let total = list.agents.len();
+    let unknown = |state: fn(&Agent) -> LinkState| {
+        list.agents
+            .iter()
+            .filter(|a| state(a) == LinkState::Unknown)
+            .count()
+    };
+    format!(
+        "  exe unknown: {} of {total}, cwd unknown: {} of {total}",
+        unknown(|a| a.exe_state),
+        unknown(|a| a.workdir_state)
+    )
+}
+
+fn process_tree_note(list: Option<&AgentList>) -> String {
+    let Some(list) = list else {
+        return String::new();
+    };
+    let total = list.agents.len();
+    let count = |f: fn(&Agent) -> bool| list.agents.iter().filter(|a| f(a)).count();
+    format!(
+        "  partial: {} of {total}, truncated: {} of {total}",
+        count(|a| a.tree.partial),
+        count(|a| a.tree.truncated)
+    )
+}
+
+/// Counts only; the targets would name paths and processes
+fn notices_line(s: &Snapshot) -> String {
+    let all_current = [s.mounts.status, s.thermal.status, s.agents.status]
+        .iter()
+        .all(|&status| status == Status::Ok);
+    let (status, why) = if all_current {
+        ("ok", "-")
+    } else {
+        ("unknown", "some sources not observed")
+    };
+    let count = |state| s.notices.iter().filter(|n| n.state == state).count();
+    format!(
+        "{:<16} {status:<12} {:<10} {why}  active {}, unknown {}, resolved {}",
+        "notices",
+        "aye",
+        count(NoticeState::Active),
+        count(NoticeState::Unknown),
+        count(NoticeState::Resolved)
+    )
 }
 
 /// メインスレッド以外のpanicは何も出さない。例外の詳細を画面に出さないため

@@ -1,6 +1,7 @@
 use crate::{
     history::Series,
     model::{Observed, Status},
+    notices::Severity,
     view::{fit_head, fmt_bytes},
 };
 use ratatui::{
@@ -316,6 +317,69 @@ fn plot(
     };
     lines.push(Line::styled(fit_head(&legend, usize::from(width)), DIM));
     lines
+}
+
+pub(super) fn severity_style(severity: Severity) -> Style {
+    match severity {
+        Severity::Critical => ERROR,
+        Severity::Warning => WARN,
+        Severity::Info => DIM,
+    }
+}
+
+/// A list screen: header lines, the table, and the start of the selected item's details
+pub(super) fn list_regions(area: Rect, header: u16) -> [Rect; 3] {
+    let preview = if area.height >= 14 {
+        (area.height * 2 / 5).min(11)
+    } else {
+        0
+    };
+    Layout::vertical([
+        Constraint::Length(header),
+        Constraint::Fill(1),
+        Constraint::Length(preview),
+    ])
+    .areas(area)
+}
+
+/// A boxed table that keeps the selected row in view. Without a box when very short.
+pub(super) fn select_table(
+    buf: &mut Buffer,
+    area: Rect,
+    title: &str,
+    columns: &[Column],
+    count: usize,
+    selected: Option<usize>,
+    row: impl Fn(usize) -> Line<'static>,
+) {
+    let mut inner = if area.height >= 5 {
+        panel(buf, area, title)
+    } else {
+        Rect::new(
+            area.x + 1,
+            area.y,
+            area.width.saturating_sub(1),
+            area.height,
+        )
+    };
+    if inner.is_empty() {
+        return;
+    }
+    if inner.height > 1 {
+        table_header(columns).render(Rect { height: 1, ..inner }, buf);
+        inner.y += 1;
+        inner.height -= 1;
+    }
+    let first = selected.map_or(0, |i| (i + 1).saturating_sub(usize::from(inner.height)));
+    for (i, y) in (first..count).zip(inner.y..inner.bottom()) {
+        list_row(buf, inner, y, row(i), selected == Some(i));
+    }
+}
+
+/// The width left for a column that takes the rest of a table
+pub(super) fn rest(width: u16, fixed: &[usize]) -> usize {
+    let used: usize = fixed.iter().filter(|&&w| w > 0).map(|w| w + 1).sum();
+    usize::from(width).saturating_sub(used)
 }
 
 pub(super) struct Panel {

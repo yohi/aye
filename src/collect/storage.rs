@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
     os::unix::ffi::OsStringExt,
     path::{Component, Path, PathBuf},
@@ -13,6 +13,7 @@ use std::{
 
 const SOURCE: &str = "statvfs";
 const MAX_LINKS: u32 = 40;
+const MAX_TMPFS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DiskUsage {
@@ -26,6 +27,49 @@ pub struct Filesystem {
     pub mount: String,
     pub fs_type: String,
     pub usage: Observed<DiskUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InodeUsage {
+    pub total: u64,
+    pub free: u64,
+    /// Free to unprivileged users
+    pub available: u64,
+    pub used: u64,
+    pub percent: f64,
+}
+
+/// What one statvfs call says. Capacity and inodes fail independently.
+#[derive(Clone, Debug)]
+pub struct Measurement {
+    pub capacity: Result<DiskUsage, Failure>,
+    pub inodes: Result<InodeUsage, Failure>,
+}
+
+/// A local or tmpfs mount, or one that is listed but never measured
+#[derive(Clone, Debug, PartialEq)]
+pub struct MountStat {
+    /// major:minor
+    pub device: String,
+    pub mount: String,
+    pub fs_type: String,
+    /// The size of a tmpfs is a limit, not reserved memory
+    pub is_tmpfs: bool,
+    pub capacity: Observed<DiskUsage>,
+    pub inodes: Observed<InodeUsage>,
+}
+
+#[derive(Debug, Default)]
+pub struct MountScan {
+    /// CLI JSON v1: local filesystems, without tmpfs
+    pub filesystems: Vec<Filesystem>,
+    /// The same entries plus visible tmpfs. Bind mounts of one device are
+    /// merged into the first visible path.
+    pub mounts: Vec<MountStat>,
+    /// More tmpfs mounts exist than are listed
+    pub truncated: bool,
+    /// (device, mount) of every line of mountinfo, to tell an unmount apart
+    pub present: BTreeSet<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,16 +309,46 @@ fn resolve(
 }
 
 pub fn statvfs(path: &Path) -> Result<DiskUsage, Failure> {
+    measure(path)?.capacity
+}
+
+/// One statvfs call, for both capacity and inodes
+pub fn measure(path: &Path) -> Result<Measurement, Failure> {
     let s = rustix::fs::statvfs(path).map_err(|e| classify(&e.into()))?;
     let bytes = |blocks: u64| blocks.saturating_mul(s.f_frsize);
     let used = bytes(s.f_blocks.saturating_sub(s.f_bfree));
     // dfと同じく、予約領域を除いた割合にする
     let usable = used.saturating_add(bytes(s.f_bavail));
-    if usable == 0 {
-        return Err(INVALID);
+    let capacity = if usable == 0 {
+        Err(INVALID)
+    } else {
+        Ok(DiskUsage {
+            total: bytes(s.f_blocks),
+            used,
+            percent: used as f64 / usable as f64 * 100.0,
+        })
+    };
+    Ok(Measurement {
+        capacity,
+        inodes: inode_usage(s.f_files, s.f_ffree, s.f_favail),
+    })
+}
+
+/// used = total - free, percent = used / (used + available)
+pub fn inode_usage(total: u64, free: u64, available: u64) -> Result<InodeUsage, Failure> {
+    // No inode count at all, as on btrfs or vfat
+    if total == 0 {
+        return Err(Failure::Unsupported(reason::NOT_REPORTED));
     }
-    Ok(DiskUsage {
-        total: bytes(s.f_blocks),
+    let used = total.checked_sub(free).ok_or(INVALID)?;
+    let usable = used
+        .checked_add(available)
+        .filter(|&n| n > 0)
+        .ok_or(INVALID)?;
+    Ok(InodeUsage {
+        total,
+        free,
+        available,
         used,
         percent: used as f64 / usable as f64 * 100.0,
     })
@@ -286,24 +360,106 @@ pub fn read_filesystems(
     now: Stamp,
     measure: &dyn Fn(&Path) -> Result<DiskUsage, Failure>,
 ) -> Vec<Filesystem> {
+    let both = |path: &Path| {
+        Ok(Measurement {
+            capacity: measure(path),
+            inodes: Err(Failure::Unsupported(reason::NOT_REPORTED)),
+        })
+    };
+    scan_mounts(t, now, &both, false).filesystems
+}
+
+/// measure is only called for safe local and tmpfs mounts, once per path
+pub fn read_mounts(
+    t: &MountTable,
+    now: Stamp,
+    measure: &dyn Fn(&Path) -> Result<Measurement, Failure>,
+) -> MountScan {
+    scan_mounts(t, now, measure, true)
+}
+
+fn scan_mounts(
+    t: &MountTable,
+    now: Stamp,
+    measure: &dyn Fn(&Path) -> Result<Measurement, Failure>,
+    with_tmpfs: bool,
+) -> MountScan {
+    let mut cache: HashMap<&Path, Result<Measurement, Failure>> = HashMap::new();
+    let mut observe = |m| observe_mount(t, m, now, measure, &mut cache);
+    let mut scan = MountScan {
+        present: t
+            .mounts
+            .iter()
+            .map(|m| (m.device.clone(), m.path.to_string_lossy().into_owned()))
+            .collect(),
+        ..Default::default()
+    };
     let mut devices = HashSet::new();
-    t.mounts
-        .iter()
-        .filter(|m| m.kind != MountKind::Hidden && m.kind != MountKind::Tmpfs)
-        .filter(|m| devices.insert(m.device.as_str()))
-        .map(|m| Filesystem {
+    for m in &t.mounts {
+        if matches!(m.kind, MountKind::Hidden | MountKind::Tmpfs)
+            || !devices.insert(m.device.as_str())
+        {
+            continue;
+        }
+        scan.filesystems.push(Filesystem {
             mount: m.path.to_string_lossy().into_owned(),
             fs_type: m.fs_type.clone(),
-            usage: if m.kind == MountKind::Local && t.is_safe(&m.path) {
-                Observed::from_result(measure(&m.path), SOURCE, now)
-            } else if m.kind == MountKind::Remote {
-                Observed::unsupported(SOURCE, reason::REMOTE)
-            } else {
-                // リモートとは限らない。fuseblkや、automountの下のローカルディスクなど
-                Observed::unsupported(SOURCE, reason::UNVERIFIED)
-            },
-        })
-        .collect()
+            usage: observe(m).capacity,
+        });
+    }
+    let (mut devices, mut tmpfs) = (HashSet::new(), 0);
+    for m in &t.mounts {
+        let is_tmpfs = m.kind == MountKind::Tmpfs;
+        // A covered mount cannot be measured through its path
+        if m.kind == MountKind::Hidden
+            || (is_tmpfs && (!with_tmpfs || !t.is_safe(&m.path)))
+            || !t.is_visible(m)
+            || !devices.insert(m.device.as_str())
+        {
+            continue;
+        }
+        if is_tmpfs {
+            if tmpfs == MAX_TMPFS {
+                scan.truncated = true;
+                continue;
+            }
+            tmpfs += 1;
+        }
+        scan.mounts.push(observe(m));
+    }
+    scan
+}
+
+fn observe_mount<'a>(
+    t: &MountTable,
+    m: &'a Mount,
+    now: Stamp,
+    measure: &dyn Fn(&Path) -> Result<Measurement, Failure>,
+    cache: &mut HashMap<&'a Path, Result<Measurement, Failure>>,
+) -> MountStat {
+    let measured = if is_local(m) && t.is_safe(&m.path) {
+        cache
+            .entry(&m.path)
+            .or_insert_with(|| measure(&m.path))
+            .clone()
+    } else if m.kind == MountKind::Remote {
+        Err(Failure::Unsupported(reason::REMOTE))
+    } else {
+        // リモートとは限らない。fuseblkや、automountの下のローカルディスクなど
+        Err(Failure::Unsupported(reason::UNVERIFIED))
+    };
+    let (capacity, inodes) = match measured {
+        Ok(both) => (both.capacity, both.inodes),
+        Err(e) => (Err(e), Err(e)),
+    };
+    MountStat {
+        device: m.device.clone(),
+        mount: m.path.to_string_lossy().into_owned(),
+        fs_type: m.fs_type.clone(),
+        is_tmpfs: m.kind == MountKind::Tmpfs,
+        capacity: Observed::from_result(capacity, SOURCE, now),
+        inodes: Observed::from_result(inodes, SOURCE, now),
+    }
 }
 
 fn kind_of(fs_type: &str) -> MountKind {

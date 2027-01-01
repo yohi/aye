@@ -2,7 +2,8 @@
 
 Linux PCのリソースと、AI Agent・ローカルLLMの稼働状況を1画面で見るための、読み取り専用のTUI/CLIです。端末のペインに開いたままにして、ちらっと見る使い方を想定しています。
 
-- CPU、メモリ、ストレージ、GPU、AI Agent、Ollamaのロード済みモデルをまとめて表示します。
+- CPU、メモリ、ストレージ(inodeとtmpfsを含む)、GPU、AI Agent、Ollamaのロード済みモデルをまとめて表示します。
+- Dockerコンテナ、Agentが動いているRepository、Network Interface、警告の一覧を専用画面で示します。
 - Disk／Network I/O、PSI、CPU温度、CPU周波数なども、取得できる範囲で表示します。
 - 取れなかった値を0や「正常」と見せず、状態と理由を示します。
 - Agentやモデルの停止、設定変更、推論リクエストは行いません。
@@ -21,18 +22,55 @@ cargo build --release
 
 | キー | 動作 |
 | --- | --- |
-| `1`〜`5` | 画面を選ぶ(Overview、System Info、Resource Usage、AI Agents、LLMs) |
+| `1`〜`8` | 画面を選ぶ(Overview、System Info、Resource Usage、AI Agents、LLMs、Services、Projects、Network & Alerts) |
 | `Tab` / `Shift+Tab`、`→` / `←`、`l` / `h` | 次/前の画面へ移る |
 | `↑` / `↓`、`j` / `k` | 行を選ぶ、またはスクロールする |
-| `Enter` | Overviewでは選択行の画面へ移る。AI Agentsでは詳細、またはコンテナの内訳を開閉する |
+| `Enter` | Overviewでは選択行の画面へ移る。AI Agentsでは詳細、またはコンテナの内訳を開閉する。Services、Projects、Network & Alertsでは詳細を開く |
+| `s` | AI Agents、Services、Projects、Network & AlertsのAlertsで並び順を変える |
+| `/` | AI Agents、Services、Network & AlertsのAlertsで絞り込む(画面ごとに別々) |
+| `v` | AI Agentsの表示、またはNetwork & AlertsのInterfacesとAlertsを切り替える |
 | `Esc` | 詳細を閉じる。それ以外ではOverviewへ戻る |
 | `q` / `Ctrl+C` | 終了する |
 
 AI Agents画面では `v` で表示を切り替え、`s` で並び順を変え、`/` で絞り込みます。フィルター入力中は `Enter` で入力を確定し、`Esc` でフィルターを消去します。終了には `Ctrl+C` を使います。ProjectはRepository単位、Worktreeは作業ツリー単位で、識別できたAgentだけを集計します。同名でも別のRepositoryは別行になり、識別できないAgentは個別に表示します。`Enter` で詳細を確認できます。
 
+幅97文字未満ではタブを短い名前(Over、Sys、Res、Svc、Proj、Netなど)で表示します。幅64文字未満ではタブを出さず、見出しに画面名を示します。
+
 幅96文字以上では主要パネルを横に並べ、136文字以上ではResourcesのStorageとGPUも横に並べます。狭い端末では一部を縦に積み、上下キーでスクロールできます。端末が低いときのLLMs画面は選択モデルを優先します。24×6より小さい端末では `Terminal too small` と表示します。
 
 一覧はCPU使用率の高い順に並び、更新のたびに順番が変わります。選択は、並び替わっても同じAgent、コンテナ、モデルを追います。選んだものが無くなったときだけ、近くの行に移ります。
+
+## Services、Projects、Network & Alerts
+
+**Services**はDockerコンテナを、稼働中・停止中・unhealthyの件数、一覧(名前、Image、State、Health、Compose project)、選択中の詳細(Composeのproject/service、短いID、Status(稼働時間の文言)、Health)で示します。Name、State、Health、Compose projectで並び替えと絞り込みができます。HealthはStatusの末尾の `(healthy)`、`(unhealthy)`、`(health: starting)` から判定し、無ければ `unknown` です。一覧は最大1000件です。Dockerを観測できないときは理由を表示し、0件とは表示しません。**systemdのサービスは収集していません。**
+
+**Projects**は、Agentの実体を確認できたRepository(ディレクトリの同一性で区別し、同名でも別の行)ごとに、観測されたAgentのいる作業ツリー数、Agent数、CPU、RSS、警告数を示します。Agentがいない作業ツリーは数えません。一部の値が欠ければ合計を出しません。RSSは共有メモリを重複して数えることがあります。確認できないAgent(コンテナ内、Gitでないディレクトリなど)は `Unknown` の1行にまとめ、どのProjectにも含めません。詳細にはブランチ(または `Detached HEAD`)と各AgentのPID、状態、CPU、RSS、稼働時間、警告を示します。`git status` などのGitコマンドは実行しません。
+
+**Network & Alerts**のInterfacesは、物理Interfaceを先に、名前、種類、リンク状態、RX／TX、速度、Duplex、MTU、Errors、Dropsを示し、選択中の詳細と物理合計のRX／TX推移を表示します(Ping、DNS、接続の監視はしません)。端末が低いと推移は詳細画面だけに出ます。速度とDuplexは、リンクアップした有線の物理Interfaceでしか読めず、それ以外は `n/a` です。Alertsは警告を、重大度と状態(Active、Unknown、Resolved)の文字、種類、対象とともに示し、詳細には観測値、しきい値、根拠、最初と最後の観測時刻を示します。警告に対する操作はありません。
+
+## 警告
+
+警告は収集時に一度だけ判定し、画面ごとに判定し直しません。最下部の行とOverviewの警告欄に出るのは、**ActiveのWARNとCRIT**だけです。INFO、Unknown、ResolvedはNetwork & AlertsのAlertsで確認します。
+
+| 種類 | 条件 |
+| --- | --- |
+| ストレージ容量 | 80%以上でWARN、90%以上でCRIT |
+| inode | 85%以上でWARN、95%以上でCRIT。利用可能なinodeが0なら `Inodes exhausted`(CRIT) |
+| CPU Package温度 | センサーの `high`(無ければ `critical − 10°C`)以上でWARN、`critical` 以上でCRIT |
+| CPU高負荷 | 1コアの90%以上が5分間続くとWARN |
+| 実行ファイルの削除 | INFO |
+| 作業ディレクトリの削除 | WARN |
+| Stale agent候補 | 下記(WARN) |
+
+Stale agent候補は、次のすべてを満たすときだけ出します。
+
+1. 実行ファイルか作業ディレクトリが削除されている。
+2. 稼働時間が24時間以上。
+3. Ayeが1コアの90%以上を120秒間続けて観測した、または生存期間の平均CPUが50%以上。
+
+PPIDが1であることと制御端末が無いことは、根拠として併記するだけで、単独では何も出しません。根拠では「生存期間の平均」と「Ayeが観測した継続時間」を分けて示し、Ayeの起動前から続いていたとは述べません。あくまで候補なので、手動で確認してください。**Ayeはプロセスの停止や修復を自動で行いません。**
+
+観測できなくなった警告はUnknownになり、条件が解消したことを新しい観測で確かめた場合だけResolvedになります。PIDが再利用されても、以前の警告は引き継ぎません。しきい値の変更には対応していません。PSIによる警告はありません。
 
 ## CLI
 
@@ -77,10 +115,11 @@ aye doctor           取得元ごとの取得可否と理由
 | CPU Package電力 | `/sys/class/powercap` のEnergy Counter | 2秒 |
 | CPU周波数 | `/sys/devices/system/cpu/cpufreq` | 2秒(上下限とGovernorは10秒) |
 | Agent | `/proc/<pid>` | 2秒 |
-| コンテナ名 | Dockerの `GET /containers/json` | 10秒 |
+| コンテナ(停止中を含む) | Dockerの `GET /containers/json?all=1` | 10秒 |
 | ロード済みモデル | Ollamaの `GET /api/ps` | 10秒 |
 
 - `OLLAMA_HOST` がループバックを指すときはそこへ、それ以外は `127.0.0.1:11434` へ接続します。受け付けるのは `[http://]ホスト[:ポート]` の形式(末尾の `/` は可)で、ホストは `localhost` かループバックのIPアドレスです。`https://` には対応していません。`https://`、大文字の `HTTP://`、パス付きの値は解釈せず、ポートの指定も無視して `127.0.0.1:11434` へ接続します。
+- Dockerへは一覧の取得1回だけを行います。停止中のコンテナも返りますが、読むのはID、名前、Image、State、Status、Composeのproject/serviceのラベルだけです。環境変数、ログ、ほかのラベルは読まず、コンテナの操作もしません。Dockerソケットへのアクセス権はroot相当の強い権限なので、付与は慎重にしてください。CLI JSONのコンテナ名は従来どおり稼働中のものだけです。
 - `DOCKER_HOST` が `unix://` ならそのソケットを使います。それ以外の形式には接続しません。未設定なら `$XDG_RUNTIME_DIR/docker.sock`、`/var/run/docker.sock` の順に探します。
 - OllamaやDockerが止まっていても、応答しなくても、ほかの値の更新は続きます。
 
@@ -109,7 +148,7 @@ aye doctor           取得元ごとの取得可否と理由
 
 応答の遅れなど一時的かもしれない失敗では、前の値を残します。更新間隔の3倍を過ぎると `stale`、最後の成功から5分を過ぎると `unavailable` になります。接続拒否のような明確な失敗では、すぐに `unavailable` にします。
 
-最下部の `!` で始まる行は警告です。Agentが5分間続けて1コアの90%以上を使っているとき、またはホスト側Agentの作業ディレクトリが削除されているときに出ます。PCが混んでいるときなどに一度でも90%を下回ると、5分を数え直します。高CPUの警告が出るのは、観測を続けるTUIだけです。短時間で終わる `aye status` には、作業ディレクトリの削除の警告だけが出ます。
+TUIの最下部の `!` で始まる行は、最も重大なActiveの警告です(「警告」の節を参照)。PCが混んでいるときなどに一度でもCPUが90%を下回ると、継続時間を数え直します。高CPUの警告が出るのは、観測を続けるTUIだけです。短時間で終わる `aye status` には、従来どおり作業ディレクトリの削除の警告だけが出ます。
 
 ## 制約
 
@@ -127,10 +166,21 @@ Agentの検出:
 
 - Memory Usedは `Total − Available` です。Availableは、空き領域と回収可能な領域を考慮したカーネルの見積もりです。Cacheは `Cached + SReclaimable` で、Buffersは別に表示します。Cacheの一部はAvailableに含まれるため、UsedやAvailableに足しません。内訳が欠けていれば、合計のCacheは取得不能とします。
 - システムのCPU使用率は、観測間隔のCPU時間の差分から、IdleとI/O Waitを引いた割合です。Guest時間はUserに含まれるため再加算しません。コア別の行は論理CPUごとで、初回やカウンターが減った直後は `Pending` です。Threads per coreは観測されたオンラインCPUの最小〜最大です。
-- AgentのCPU使用率は1コアを100%とします。Agentが起動した子プロセスの消費は含みません。
+- AgentのCPU使用率は1コアを100%とします。一覧の値には、Agentが起動した子プロセスの消費は含みません(詳細のTree totalを参照)。
 - RSSはプロセス間で共有するメモリを重複して数えます。合計は目安です。
 - Ollamaからはロード済みかどうかしか分かりません。推論中かどうかは常に `Unknown` です。
 - クラウドLLMの観測には対応していません。
+
+## ストレージ、inode、tmpfs
+
+- inodeの使用数は `f_files − f_ffree`、使用率は `used / (used + f_favail) × 100` です。総inode数が0のファイルシステム(btrfsなど)は `Unsupported` とし、0%にはしません。容量とinodeは別々に扱い、片方が取れなくてももう片方を示します。
+- Resource Usageの `Filesystems & Inodes` には、ローカルのファイルシステムと、見えていて安全と確認できたtmpfs(最大64)を表示します。同じデバイス(major:minor)のbind mountは最初のパスにまとめます。リモート、未確認、automountの下のマウントは測りません。
+- STATEの `OK` は、容量とinodeの両方を測れて警告が無い場合だけです。
+- **tmpfsのサイズは上限であり、予約されたRAMではありません。** ディスクやメモリの合計には足しません。ramfsはtmpfsとして扱いません。
+
+## Agentのプロセスツリー
+
+AI Agentsの詳細には、実行ファイルと作業ディレクトリの状態(Present、Deleted、Unknown)、子孫プロセス、Agent自身と子孫を合わせたCPU／RSSを示します。子孫はコマンド名だけを読み、引数は読みません。入れ子のAgentの子孫は、内側のAgentに含めます。深さ16、256件で打ち切り、打ち切りや読めないプロセスがある場合は合計を出しません。削除の判定は、リンクの末尾の ` (deleted)` だけでは行わず、同じマウント名前空間の安全なパスでリンク数が0であることを確かめます。確かめられなければ `Unknown` です。作業ディレクトリのパスが見つからないだけで削除を確認できない場合は、「削除未確認」の警告を出し、Stale agent候補の根拠には使いません。
 
 ## GPU / NPUの取得範囲
 
@@ -156,7 +206,7 @@ Agentの検出:
 
 - PSIは、Resourceの待ちでタスクが止まっていた時間の割合です。使用率ではありません。`some` は1つ以上のタスクが、`full` はアイドルでない全タスクが止まっていた割合です。システム全体のCPU `full` はカーネルでは定義されないため `N/A` にします。Triggerは設定しません。表示はホスト全体の値で、cgroupごとの値ではありません。
 - CPU Package温度は `Package id N`(AMDは `Tdie`、無ければ `Tctl`)だけを使います。Coreの最高温度で代用しません。ラベルの無いセンサーをCPUとはみなしません。
-- `!` の温度警告は、センサーが公開する `high`(無ければ `critical − 10°C`)以上のときにOverviewだけに出します。
+- 温度警告は、センサーが公開するしきい値だけを使います(「警告」の節を参照)。`high` も `critical` も無いセンサーは警告しません。
 - CPU Package電力は、RAPLのEnergy Counterの差分から求めた平均です。**CPUが自分で見積もった値で、PC全体の消費電力や電力計の実測値ではありません。** `core`、`uncore`、`dram` はPackageなどの内側なので足しません。`psys` はCPU以外を含むため合計に入れません。
 - `energy_uj` は多くの環境でrootしか読めません。その場合は `permission denied` と表示します。Ayeは権限の変更や `sudo` をしません。
 - CPU周波数は、`cpuinfo_avg_freq`(ハードウェアが測った平均)があればそれを、無ければ `scaling_cur_freq`(Driverによっては要求値)を使います。どちらを使ったかはSystem Infoに示します。P／EコアとPolicyの対応付けはしていません。
@@ -205,6 +255,13 @@ Intel Core Ultra 7 270K Plus、Linux 7.0.0-34の1台で確認しました。
 - 取得できなかった項目: Package電力(権限なし)、GPUの温度と電力(i915の内蔵GPUは公開しない)、Fan回転数(`acpi_fan` が値を返さない)。NVMeとWi-Fiの温度は上記の理由で読んでいません。
 - 未検証: 負荷をかけたときの値。USB／SATA Disk、RAID、VPN、AMD／NVIDIAのGPU、RAPLを読める環境は、見本ファイルのテストだけです。
 - 同じPCで変更前と同時に180秒動かした比較(120×40、約880プロセス、28 Agent)では、平均CPUが1コアの0.89%から1.18%へ、平均RSSが6,199 KiBから6,716 KiBへ増えました。
+
+### 未対応と未検証
+
+- 未対応: systemdのサービス、コンテナのCPU／メモリ／ネットワーク／Block I/Oと再起動回数、PSIによる警告、しきい値の設定変更。
+- 実端末の確認: 上記と同じ1台のtmuxで、80×24、120×40、160×50の全8画面を開き、終了後に端末設定が戻ることを確かめました。詳細画面の操作は80×24で確かめています。
+- 性能(公開前の削除判定の修正より前のバイナリで測定し、修正後は測り直していません): Phase 2Eの変更前後を同時に180秒動かした比較(120×40、約810〜830プロセス、26 Agent、コンテナ41)では、平均CPUが1コアの1.77%と1.68%で、差は測定の揺れの範囲とみなしています。平均RSSは5,508 KiBから6,964 KiBへ増えました。Docker APIの呼び出し回数は同じで、subprocessは起動しません。`statvfs` はtmpfsを含む分だけ増えます。画面切り替えの応答時間は数値で測っていません。
+- 未検証: tmux以外の端末ソフト、MSRV 1.88でのビルド、hidepidや他ユーザーのプロセスがある実機、tmpfs以外(btrfs、overlayfsなど)での削除判定。異常残留Agentとinode枯渇は、実機で再現せず見本データのテストだけです。
 
 設計は[設計書](docs/superpowers/specs/2026-12-30-aye-tui-mvp-design.md)を参照してください。
 

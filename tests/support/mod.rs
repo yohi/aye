@@ -8,6 +8,7 @@ use aye::{
     },
     history::History,
     model::*,
+    notices::*,
     store::*,
     tui::{self, app::*},
 };
@@ -289,6 +290,12 @@ pub fn agent(pid: u32, kind: AgentKind, cpu: Option<f64>, rss_mib: u64, project:
         repository: Observed::pending("git metadata"),
         container_id: None,
         activity: Observed::unknown("proc", reason::NOT_OBSERVABLE),
+        exe_state: LinkState::Present,
+        workdir_state: LinkState::Present,
+        has_tty: true,
+        lifetime_cpu_percent: None,
+        state: 'S',
+        tree: ProcessTree::default(),
     }
 }
 /// 30 Agent(ホスト28、コンテナlab-gに2)、ゾンビ18、行数29
@@ -434,7 +441,33 @@ pub fn snapshot() -> Snapshot {
         sustained_cpu: Some(100.0),
         cwd_deleted: true,
     }];
+    s.notices = vec![
+        notice(NoticeKind::SustainedCpu, "opencode 1234567: high CPU"),
+        notice(
+            NoticeKind::DeletedWorkdir,
+            "opencode 1234567: working directory deleted",
+        ),
+    ];
     s
+}
+
+/// An active warning of the agent 1234567
+pub fn notice(kind: NoticeKind, summary: &str) -> Notice {
+    Notice {
+        kind,
+        severity: Severity::Warning,
+        target: NoticeTarget::Agent {
+            pid: 1234567,
+            start_ticks: 1,
+        },
+        summary: summary.into(),
+        observed: "observed".into(),
+        threshold: "threshold".into(),
+        evidence: Vec::new(),
+        first_observed_ms: 1_000_000,
+        last_observed_ms: 1_000_000,
+        state: NoticeState::Active,
+    }
 }
 pub fn config(f: &FakeRoot, ollama: Endpoint) -> Config {
     f.write(
