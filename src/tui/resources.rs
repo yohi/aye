@@ -3,13 +3,14 @@ use super::widgets::{
     missing, status_style, status_word, table_header, table_row, used_of, worded,
 };
 use crate::{
+    collect::storage::Filesystem,
     history::History,
     model::{Observed, Status},
     store::Snapshot,
-    view::{fit_tail, fmt_bytes, fmt_duration, percent, short},
+    view::{fit_head, fit_tail, fmt_bytes, fmt_duration, percent, short},
 };
 use ratatui::{layout::Rect, style::Style, text::Line};
-use std::borrow::Cow;
+use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) fn system_page(area: Rect, s: &Snapshot) -> Page {
@@ -248,6 +249,12 @@ fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
         }
     }
     let mount = mount_width(free, track);
+    let mount_labels = s
+        .filesystems
+        .value
+        .as_deref()
+        .filter(|_| abbreviate_mount && mount > 0)
+        .map(|list| abbreviated_mount_labels(list, mount));
     let cols = [
         Column::text("MOUNT", mount),
         Column::text(
@@ -267,7 +274,7 @@ fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
             status_style(s.filesystems.status),
         )),
         Some([]) => lines.push(Line::styled("No filesystems observed", DIM)),
-        Some(list) => lines.extend(list.iter().map(|fs| {
+        Some(list) => lines.extend(list.iter().enumerate().map(|(index, fs)| {
             let bytes = |f: fn(&crate::collect::storage::DiskUsage) -> u64| {
                 short(&fs.usage, |u| fmt_bytes(f(u)))
             };
@@ -280,13 +287,11 @@ fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
             } else {
                 status_style(fs.usage.status)
             };
-            let mount_name = if abbreviate_mount {
-                Cow::Owned(fit_tail(&fs.mount, mount))
-            } else {
-                Cow::Borrowed(fs.mount.as_str())
-            };
+            let mount_name = mount_labels
+                .as_ref()
+                .map_or(fs.mount.as_str(), |labels| labels[index].as_str());
             let cells = [
-                (mount_name.as_ref(), Style::default()),
+                (mount_name, Style::default()),
                 (fs.fs_type.as_str(), DIM),
                 (&bytes(|u| u.total), DIM),
                 (&bytes(|u| u.used), Style::default()),
@@ -298,6 +303,48 @@ fn storage(s: &Snapshot, width: u16, with_bar: bool) -> Panel {
         })),
     }
     Panel::new(observed_title("Storage", &s.filesystems), lines)
+}
+
+fn abbreviated_mount_labels(filesystems: &[Filesystem], width: usize) -> Vec<String> {
+    let mut labels: Vec<_> = filesystems
+        .iter()
+        .map(|fs| fit_tail(&fs.mount, width))
+        .collect();
+
+    // Keep the parent visible when multiple mount paths end alike.
+    let duplicated_tails = duplicate_labels(&labels);
+    for ((label, fs), duplicate) in labels.iter_mut().zip(filesystems).zip(duplicated_tails) {
+        if duplicate {
+            *label = fit_head(&fs.mount, width);
+        }
+    }
+
+    // If neither end distinguishes the mounts, use their table row numbers.
+    let duplicated_labels = duplicate_labels(&labels);
+    for (index, ((label, fs), duplicate)) in labels
+        .iter_mut()
+        .zip(filesystems)
+        .zip(duplicated_labels)
+        .enumerate()
+    {
+        if duplicate {
+            let marker = format!("#{} ", index + 1);
+            let tail = fit_tail(&fs.mount, width.saturating_sub(marker.len()));
+            *label = marker + &tail;
+        }
+    }
+    labels
+}
+
+fn duplicate_labels(labels: &[String]) -> Vec<bool> {
+    let mut counts = HashMap::new();
+    for label in labels {
+        *counts.entry(label.as_str()).or_insert(0) += 1;
+    }
+    labels
+        .iter()
+        .map(|label| counts[label.as_str()] > 1)
+        .collect()
 }
 
 fn observed_title<T>(title: &str, value: &Observed<T>) -> String {

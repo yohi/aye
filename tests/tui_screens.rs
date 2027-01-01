@@ -83,6 +83,63 @@ fn resources_storage_keeps_same_filesystem_mounts_distinct() {
 }
 
 #[test]
+fn resources_storage_distinguishes_mounts_with_the_same_shortened_suffix() {
+    let mut s = snapshot();
+    let filesystems = s.filesystems.value.as_mut().unwrap();
+    filesystems.truncate(1);
+    filesystems[0].mount = "/mnt/a/snapshots/current".into();
+    let mut second = filesystems[0].clone();
+    second.mount = "/mnt/b/snapshots/current".into();
+    let usage = second.usage.value.as_mut().unwrap();
+    usage.used = 83 << 30;
+    usage.percent = 83.0;
+    filesystems.push(second);
+
+    let mut missing = Vec::new();
+    for width in [48, 60, 160] {
+        let text = show(&on(Screen::Resources), &s, width, 44);
+        let mounts = if width == 160 {
+            ["/mnt/a/snapshots/current", "/mnt/b/snapshots/current"]
+        } else {
+            ["/mnt/a/", "/mnt/b/"]
+        };
+        for (mount, usage) in mounts.into_iter().zip(["41%", "83%"]) {
+            let row = text
+                .lines()
+                .find(|line| line.contains("ext4") && line.contains(usage))
+                .unwrap();
+            if !row.contains(mount) {
+                missing.push(format!("{width} columns: expected {mount} on {row}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+#[test]
+fn resources_storage_marks_rows_if_both_shortened_ends_collide() {
+    let mut s = snapshot();
+    let filesystems = s.filesystems.value.as_mut().unwrap();
+    filesystems.truncate(1);
+    filesystems[0].mount = "/mnt/shared-parent/a/snapshots/current".into();
+    let mut second = filesystems[0].clone();
+    second.mount = "/mnt/shared-parent/b/snapshots/current".into();
+    second.usage = Observed::unavailable("statvfs", reason::PERMISSION);
+    filesystems.push(second);
+
+    let text = show(&on(Screen::Resources), &s, 48, 44);
+    for (marker, usage) in [("#1 ", "41%"), ("#2 ", "n/a")] {
+        assert!(
+            text.lines().any(|line| line.contains(marker)
+                && line.contains("current")
+                && line.contains("ext4")
+                && line.contains(usage)),
+            "{marker} and {usage} must appear on the same row\n{text}"
+        );
+    }
+}
+
+#[test]
 fn agent_controls_and_process_columns_are_distinct_rows() {
     let text = show(&on(Screen::Agents), &snapshot(), 120, 40);
     let controls = text.lines().find(|line| line.contains("View:")).unwrap();
