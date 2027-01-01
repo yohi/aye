@@ -5,7 +5,7 @@ use aye::{
     model::*,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
 };
 use support::*;
@@ -450,6 +450,58 @@ fn intel_npu_usage_uses_monotonic_elapsed_time_across_suspend() {
     let npus = read_npus_at(&roots, second, &mounts, &mut sampler).unwrap();
 
     assert_eq!(npus[0].usage_percent.value, Some(0.1));
+}
+
+#[test]
+fn npu_counter_stamp_is_taken_after_counter_read() {
+    let f = FakeRoot::new();
+    add_intel_npu(&f, 0, "0000:00:0b.0");
+    let roots = f.roots();
+    let mounts = MountTable::read(&roots).unwrap();
+    let now = Cell::new(at(0));
+    let read_delay_ms = Cell::new(100);
+    let probe = |path: &Path| {
+        if path
+            .file_name()
+            .is_some_and(|name| name == "npu_busy_time_us")
+        {
+            let mut stamp = now.get();
+            let delay = read_delay_ms.get();
+            stamp.boot_ms += delay;
+            stamp.monotonic_ms += delay;
+            stamp.unix_ms += delay;
+            now.set(stamp);
+        }
+        probe_link(path)
+    };
+    let mut sampler = NpuSampler::default();
+    read_npus(
+        &roots,
+        at(0),
+        &mut || now.get(),
+        &mounts,
+        &probe,
+        &mut sampler,
+    )
+    .unwrap();
+
+    f.write(
+        "sys/devices/pci0000:00/0000:00:0b.0/npu_busy_time_us",
+        "2201000\n",
+    );
+    now.set(at(2_100));
+    read_delay_ms.set(200);
+    let npus = read_npus(
+        &roots,
+        at(2_100),
+        &mut || now.get(),
+        &mounts,
+        &probe,
+        &mut sampler,
+    )
+    .unwrap();
+
+    assert_eq!(npus[0].usage_percent.value, Some(100.0));
 }
 
 #[test]

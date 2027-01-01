@@ -218,11 +218,11 @@ fn read_npu(
         .clone()
         .unwrap_or_else(|| device.to_string_lossy().into_owned());
     let usage_percent = if driver.as_deref() == Some("intel_vpu") {
-        let counter_at = counter_stamp();
-        match read("npu_busy_time_us")
+        let counter = read("npu_busy_time_us")
             .map_err(unsupported_if_missing)
-            .and_then(|text| parse_u64(&text))
-        {
+            .and_then(|text| parse_u64(&text));
+        let counter_at = counter_stamp();
+        match counter {
             Ok(busy) => match sampler.observe(&key, busy, counter_at) {
                 Ok(Some(percent)) => Observed::ok(percent, "sysfs/ivpu", counter_at),
                 Ok(None) => Observed::pending("sysfs/ivpu"),
