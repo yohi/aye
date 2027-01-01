@@ -487,14 +487,14 @@ fn agent_preview(area: Rect, s: &Snapshot, a: &Agent) -> Page {
             lines,
         )]
     });
-    let limit = usize::from(area.height)
-        .saturating_sub(page.height() + 4)
-        .min(12);
-    page.row([1], |[width]| {
-        let mut lines = Vec::new();
-        process_tree_lines(&mut lines, a, width, limit);
-        [Panel::new("Process Tree", lines)]
-    });
+    let line_limit = page.remaining_panel_lines().min(14);
+    if line_limit > 0 {
+        page.row([1], |[width]| {
+            let mut lines = Vec::new();
+            process_tree_lines(&mut lines, a, width, line_limit);
+            [Panel::new("Process Tree", lines)]
+        });
+    }
     page
 }
 
@@ -1045,20 +1045,27 @@ fn process_details(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16) {
         ),
         width,
     ));
-    process_tree_lines(lines, a, width, a.tree.nodes.len());
+    process_tree_lines(lines, a, width, usize::MAX);
 }
 
-fn process_tree_lines(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16, limit: usize) {
-    let mut heading = format!("{} descendant(s)", a.tree.nodes.len());
+fn process_tree_lines(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16, line_limit: usize) {
+    let start = lines.len();
+    let count = a.tree.nodes.len();
+    let mut heading = format!("{count} descendant(s)");
     if a.tree.partial {
         heading.push_str(" · partial: some processes could not be read");
     }
     if a.tree.truncated {
         heading.push_str(" · truncated at the depth or node limit");
     }
-    lines.extend(field_wrapped("Process tree:", heading, width));
-    for n in a.tree.nodes.iter().take(limit) {
-        lines.extend(field_wrapped(
+    let heading_limit = line_limit.saturating_sub(usize::from(count > 0));
+    lines.extend(
+        field_wrapped("Process tree:", heading, width)
+            .into_iter()
+            .take(heading_limit),
+    );
+    for (index, n) in a.tree.nodes.iter().enumerate() {
+        let child = field_wrapped(
             &format!("{}└", "  ".repeat(usize::from(n.depth.saturating_sub(1)))),
             format!(
                 "{} #{} {} · CPU {} · RSS {} · up {}",
@@ -1070,16 +1077,16 @@ fn process_tree_lines(lines: &mut Vec<Line<'static>>, a: &Agent, width: u16, lim
                 worded(&n.elapsed_secs, |n| fmt_duration(*n)),
             ),
             width,
-        ));
-    }
-    if a.tree.nodes.len() > limit {
-        lines.push(Line::styled(
-            format!(
-                "+{} descendants · Enter for details",
-                a.tree.nodes.len() - limit
-            ),
-            DIM,
-        ));
+        );
+        let omission_line = usize::from(index + 1 < count);
+        if lines.len() - start + child.len() + omission_line > line_limit {
+            lines.push(Line::styled(
+                format!("+{} descendants · Enter for details", count - index),
+                DIM,
+            ));
+            break;
+        }
+        lines.extend(child);
     }
 }
 

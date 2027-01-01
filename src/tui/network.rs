@@ -178,7 +178,7 @@ fn push_history(page: &mut Page, s: &Snapshot, h: &History, boot_ms: u64) {
     });
 }
 
-fn interface_panel(i: &NetInterface, width: u16, full: bool) -> Panel {
+fn interface_panel(i: &NetInterface, width: u16, full: bool, line_limit: usize) -> Panel {
     let [speed, duplex, mtu] = link(i);
     let mut lines = if full {
         field_wrapped("Name:", i.name.clone(), width)
@@ -219,17 +219,21 @@ fn interface_panel(i: &NetInterface, width: u16, full: bool) -> Panel {
     ] {
         lines.extend(field_wrapped(label, format!("RX {rx} · TX {tx}"), width));
     }
+    lines.truncate(line_limit);
     Panel::new(format!("Interface: {}", clean(&i.name)), lines)
 }
 
-fn active_panel(s: &Snapshot) -> Panel {
-    let mut warnings = active_warnings(&s.notices);
+fn active_panel(warnings: &[&Notice], line_limit: usize) -> Panel {
+    let shown = warnings
+        .len()
+        .min(3)
+        .min(line_limit.saturating_sub(usize::from(warnings.len() > line_limit)));
     let mut lines: Vec<_> = warnings
-        .by_ref()
-        .take(3)
+        .iter()
+        .take(shown)
         .map(|n| Line::styled(clean(&notice_line(n)), severity_style(n.severity)))
         .collect();
-    let remaining = warnings.count();
+    let remaining = warnings.len() - shown;
     if remaining > 0 {
         lines.push(Line::styled(
             format!("+{remaining} more · v for Alerts"),
@@ -256,7 +260,7 @@ pub(super) fn detail_page(
     match target {
         Target::Interface(name) => {
             let i = interfaces(s).into_iter().find(|i| i.name == *name)?;
-            page.row([1], |[width]| [interface_panel(i, width, true)]);
+            page.row([1], |[width]| [interface_panel(i, width, true, usize::MAX)]);
             // Full detail is a separate page, including the shared history
             // so it remains reachable when the list view is too short.
             push_history(&mut page, s, h, boot_ms);
@@ -331,11 +335,29 @@ fn draw_interfaces(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
     let [_, table, preview] = list_regions(main, 0, list.len());
     if !preview.is_empty() {
         let mut page = Page::spaced(preview);
+        let together = master_detail(main).is_some();
+        let warnings: Vec<_> = if together {
+            active_warnings(&s.notices).collect()
+        } else {
+            Vec::new()
+        };
         if let Some(interface) = list.get(app.selected.unwrap_or(0)) {
-            page.row([1], |[width]| [interface_panel(interface, width, false)]);
+            let line_limit = if warnings.is_empty() {
+                usize::MAX
+            } else {
+                // Reserve an alert panel with one warning and, when needed, one
+                // line for the rest. Leave extra room for alerts if the interface fits.
+                let alert_height = 3 + usize::from(warnings.len() > 1);
+                page.remaining_panel_lines()
+                    .saturating_sub(alert_height + page.row_gap())
+            };
+            page.row([1], |[width]| {
+                [interface_panel(interface, width, false, line_limit)]
+            });
         }
-        if master_detail(main).is_some() {
-            page.row([1], |_| [active_panel(s)]);
+        let alert_lines = page.remaining_panel_lines();
+        if together && alert_lines > 0 {
+            page.row([1], |_| [active_panel(&warnings, alert_lines)]);
         }
         page.draw(f.buffer_mut(), 0);
     }

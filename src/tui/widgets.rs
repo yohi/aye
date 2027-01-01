@@ -522,6 +522,16 @@ impl Page {
         usize::from(self.height)
     }
 
+    pub fn row_gap(&self) -> usize {
+        usize::from(self.gap)
+    }
+
+    /// Remaining body lines after reserving the next panel's gap and borders.
+    pub fn remaining_panel_lines(&self) -> usize {
+        let gap = if self.height == 0 { 0 } else { self.row_gap() };
+        usize::from(self.area.height).saturating_sub(self.height() + gap + 2)
+    }
+
     pub fn draw(self, buf: &mut Buffer, top: usize) {
         let top = top.min(self.height().saturating_sub(usize::from(self.area.height))) as u16;
         let bottom = top.saturating_add(self.area.height);

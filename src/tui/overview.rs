@@ -762,7 +762,7 @@ fn resource_cards(s: &Snapshot) -> [Vec<Line<'static>>; 4] {
     }
     let root = s.mounts.value.iter().flatten().find(|m| m.mount == "/");
     fs.push(field(
-        "Root inodes:",
+        "Inodes (/):",
         root.map_or_else(
             || {
                 if s.mounts.status == Status::Ok {

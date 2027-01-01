@@ -1119,3 +1119,48 @@ fn visual_standard_thermal_values_keep_the_full_unavailable_status() {
         assert!(contents.trim_end().ends_with(entry), "{row}");
     }
 }
+
+#[test]
+fn compact_panels_show_the_full_root_inode_status_in_standard_overview() {
+    let mut s = rich();
+    s.mounts.value.as_mut().unwrap()[0].inodes =
+        Observed::unsupported("statvfs", reason::NOT_SUPPORTED);
+    let text = show(&on(Screen::Overview, (120, 40)), &s, 120, 40);
+    has(&text, &["Inodes (/): Unsupported"]);
+}
+
+#[test]
+fn compact_panels_keep_the_agent_omission_notice_after_wrapped_children() {
+    let mut s = rich();
+    let tree = &mut s.agents.value.as_mut().unwrap().agents[0].tree;
+    tree.nodes[0].comm = "c".into();
+    tree.nodes[1].comm = format!("second-child-{}", "a".repeat(60));
+    let size = (120, 25);
+    let mut app = on(Screen::Agents, size);
+    press(&mut app, &s, &[Down]);
+    let preview = show(&app, &s, size.0, size.1);
+    has(
+        &preview,
+        &["c #5001", "+19 descendants · Enter for details"],
+    );
+    assert!(!preview.contains("second-child-"), "{preview}");
+    press(&mut app, &s, &[Enter]);
+    has(&scrolled(&mut app, &s, size), &["second-child-"]);
+}
+
+#[test]
+fn compact_panels_reserve_network_space_for_a_warning_and_omission_notice() {
+    let s = rich();
+    let size = (120, 20);
+    let text = show(&on(Screen::Network, size), &s, size.0, size.1);
+    let alerts = text.split_once("╭─ Active Alerts ").unwrap().1;
+    has(
+        &text,
+        &["RX physical total", "TX physical total", "Interface: eno1"],
+    );
+    has(alerts, &["+3 more · v for Alerts"]);
+    assert!(
+        alerts.lines().take(3).any(|line| line.contains("│ ! CRIT")),
+        "{text}"
+    );
+}
