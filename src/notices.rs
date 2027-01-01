@@ -30,7 +30,8 @@ pub const INODE_WARNING: f64 = 85.0;
 pub const INODE_CRITICAL: f64 = 95.0;
 /// Without a "high" of its own, a sensor warns this far below "critical" (°C)
 pub const BELOW_CRITICAL: f64 = 10.0;
-/// A stale agent candidate has a deleted exe or cwd, is at least this old,
+/// A stale agent candidate (long-running and busy, deletion unconfirmed) has
+/// PPID 1 and no controlling terminal, is at least this old,
 pub const STALE_UPTIME_SECS: u64 = 86_400;
 /// and either was seen at 90% CPU or more for this long,
 pub const STALE_SUSTAINED_MS: u64 = 120_000;
@@ -329,6 +330,11 @@ impl NoticeBook {
                 self.entries.remove(&key);
             }
         }
+        // a limit has no use once its notice is forgotten
+        let entries = &self.entries;
+        self.temperature_limits.retain(|target, _| {
+            entries.contains_key(&(NoticeKind::CpuTemperature, target.clone()))
+        });
     }
 }
 
@@ -465,31 +471,12 @@ fn agent_findings(a: &Agent, sustained_ms: Option<u64>) -> Vec<Notice> {
             ">= 90% CPU for 300s",
         );
     }
-    let exe = a.exe_state == LinkState::Deleted;
-    let cwd = a.workdir_state == LinkState::Deleted;
     // A missing path alone does not prove a deletion: it is still warned about,
-    // as CLI v1 does, but is no evidence for a stale agent.
+    // as CLI v1 does.
     let cwd_missing = a.workdir_state == LinkState::Unknown
         && a.container_id.is_none()
         && current(&a.project) == Some(&Project::Deleted);
-    if exe {
-        add(
-            NoticeKind::DeletedExecutable,
-            Severity::Info,
-            "executable deleted",
-            "executable deleted".into(),
-            "file removed",
-        );
-    }
-    if cwd {
-        add(
-            NoticeKind::DeletedWorkdir,
-            Severity::Warning,
-            "working directory deleted",
-            "working directory deleted".into(),
-            "directory removed",
-        );
-    } else if cwd_missing {
+    if cwd_missing {
         add(
             NoticeKind::DeletedWorkdir,
             Severity::Warning,
@@ -503,17 +490,11 @@ fn agent_findings(a: &Agent, sustained_ms: Option<u64>) -> Vec<Notice> {
     let lifetime = a.lifetime_cpu_percent;
     let busy = observed.is_some() || lifetime.is_some_and(|p| p >= STALE_LIFETIME_PERCENT);
     if let Some(uptime) = uptime.filter(|&u| u >= STALE_UPTIME_SECS)
-        && (exe || cwd)
+        && a.ppid == 1
+        && !a.has_tty
         && busy
     {
-        let mut evidence = Vec::new();
-        if exe {
-            evidence.push("executable deleted".to_string());
-        }
-        if cwd {
-            evidence.push("working directory deleted".to_string());
-        }
-        evidence.push(format!("uptime {}", fmt_duration(uptime)));
+        let mut evidence = vec![format!("uptime {}", fmt_duration(uptime))];
         // Aye can only claim the time it watched itself
         if let Some(ms) = observed {
             evidence.push(format!(
@@ -524,23 +505,20 @@ fn agent_findings(a: &Agent, sustained_ms: Option<u64>) -> Vec<Notice> {
         if let Some(p) = lifetime {
             evidence.push(format!("lifetime average CPU {p:.0}%"));
         }
-        if a.ppid == 1 {
-            evidence.push("PPID 1 (supporting evidence only)".to_string());
-        }
-        if !a.has_tty {
-            evidence.push("no controlling terminal (supporting evidence only)".to_string());
-        }
+        evidence.push("PPID 1".to_string());
+        evidence.push("no controlling terminal".to_string());
         if let Some(rss) = current(&a.rss_bytes) {
             evidence.push(format!("RSS {}", fmt_bytes(*rss)));
         }
+        evidence.push("deletion of its files is not confirmed".to_string());
         evidence.push("Manual inspection recommended".to_string());
         let mut stale = notice(
             NoticeKind::StaleAgent,
             Severity::Warning,
             &target,
-            format!("{name}: stale agent candidate"),
+            format!("{name}: long-running high-CPU candidate (deletion unconfirmed)"),
             format!("uptime {}", fmt_duration(uptime)),
-            "deleted exe or cwd, uptime >= 24h, and CPU >= 90% for 120s or lifetime average >= 50%"
+            "uptime >= 24h, PPID 1, no terminal, and CPU >= 90% for 120s or lifetime average >= 50%"
                 .into(),
         );
         stale.evidence = evidence;
@@ -554,16 +532,67 @@ fn agent_cleared(kind: NoticeKind, a: &Agent) -> bool {
     let below = current(&a.cpu_percent).is_some_and(|&c| c < HIGH_CPU_PERCENT);
     match kind {
         NoticeKind::SustainedCpu => below,
-        NoticeKind::DeletedExecutable => a.exe_state == LinkState::Present,
         NoticeKind::DeletedWorkdir => a.workdir_state == LinkState::Present,
         NoticeKind::StaleAgent => {
-            let intact = a.exe_state == LinkState::Present && a.workdir_state == LinkState::Present;
+            let attached = a.ppid != 1 || a.has_tty;
             let young = current(&a.elapsed_secs).is_some_and(|&u| u < STALE_UPTIME_SECS);
             let idle = below
                 && a.lifetime_cpu_percent
                     .is_some_and(|p| p < STALE_LIFETIME_PERCENT);
-            intact || young || idle
+            attached || young || idle
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sensor(device: usize) -> NoticeTarget {
+        NoticeTarget::Sensor {
+            driver: "coretemp".into(),
+            device: format!("{device:03}"),
+            label: Some("Package".into()),
+        }
+    }
+
+    #[test]
+    fn a_limit_lives_exactly_as_long_as_its_temperature_notice() {
+        let kind = NoticeKind::CpuTemperature;
+        let mut book = NoticeBook::default();
+        let warn = |book: &mut NoticeBook, devices: std::ops::Range<usize>, unix_ms| {
+            let found = devices
+                .map(|d| {
+                    book.temperature_limits.insert(sensor(d), 80.0);
+                    let s = String::new;
+                    notice(kind, Severity::Warning, &sensor(d), s(), s(), s())
+                })
+                .collect();
+            let now = Stamp {
+                unix_ms,
+                monotonic_ms: unix_ms,
+                boot_ms: unix_ms,
+            };
+            book.settle(|k| k == kind, found, |_, _| false, now);
+        };
+        // one sensor that becomes the oldest Unknown, then MAX_HISTORY newer ones
+        warn(&mut book, 0..1, 1);
+        warn(&mut book, 1..MAX_HISTORY + 1, 2);
+        warn(&mut book, MAX_HISTORY + 1..MAX_HISTORY + 2, 3);
+        warn(&mut book, 0..0, 4);
+        warn(&mut book, 0..0, 5);
+
+        let kept: BTreeSet<_> = book.entries.keys().map(|(_, t)| t.clone()).collect();
+        assert_eq!(kept.len(), MAX_HISTORY);
+        assert!(!kept.contains(&sensor(0)));
+        assert_eq!(
+            book.temperature_limits
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            kept
+        );
+        assert!(book.temperature_limits.values().all(|&l| l == 80.0));
     }
 }

@@ -1,8 +1,8 @@
 use super::{
-    INVALID, Roots, classify, read_small,
+    INVALID, Roots, classify,
     repository::{self, DirectoryId, RepoCache, Repository},
     resources::read_uptime,
-    storage::{MountKind, MountTable, Probe, probe_link, resolve_local},
+    storage::{MountTable, Probe, probe_link, resolve_local},
 };
 use crate::{
     clock::Stamp,
@@ -11,7 +11,7 @@ use crate::{
 };
 use rustix::{
     fd::OwnedFd,
-    fs::{AtFlags, CWD, Mode, OFlags, StatxFlags, openat, readlinkat, statx},
+    fs::{CWD, Mode, OFlags, openat, readlinkat},
 };
 use serde::Serialize;
 use std::{
@@ -30,7 +30,6 @@ const SOURCE: &str = "proc";
 const DELETED: &[u8] = b" (deleted)";
 const MAX_TREE_DEPTH: u8 = 16;
 const MAX_TREE_NODES: usize = 256;
-const MAX_MAPS: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,7 +130,8 @@ pub struct Agent {
     pub tree: ProcessTree,
 }
 
-/// Whether the file behind /proc/<pid>/exe or cwd still exists
+/// Whether the file behind /proc/<pid>/exe or cwd still exists. The scanner
+/// cannot confirm a deletion, so it never reports Deleted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LinkState {
     Present,
@@ -404,14 +404,8 @@ impl AgentScanner {
                 Ok(repo)
             });
             let exe = std::fs::read_link(c.dir.join("exe")).ok();
-            let exe_state = exe_state(
-                exe.as_deref(),
-                || read_small(&c.dir.join("maps"), MAX_MAPS).ok(),
-                same_ns,
-                &mounts,
-                || link_and_inode(&c.dir.join("exe")),
-            );
-            let workdir_state = cwd_state(cwd.as_deref().ok());
+            let exe_state = link_state(exe.as_deref());
+            let workdir_state = link_state(cwd.as_deref().ok());
             let home = self.roots.home.as_deref();
             let project = cwd.as_ref().map_err(|e| *e).and_then(|cwd| {
                 // A verified worktree gives the same legacy display label as the
@@ -471,88 +465,14 @@ impl AgentScanner {
     }
 }
 
-/// A cwd with the suffix cannot be told apart from a real name without reaching
-/// the directory, and nothing shows beforehand that its filesystem is local.
-fn cwd_state(target: Option<&Path>) -> LinkState {
+/// A " (deleted)" suffix can be part of a real name, and telling the two apart
+/// needs a stat of the file itself, which nothing here can show beforehand to be
+/// on a local filesystem. So a deletion is never confirmed.
+fn link_state(target: Option<&Path>) -> LinkState {
     match target {
         Some(t) if !t.as_os_str().as_bytes().ends_with(DELETED) => LinkState::Present,
         _ => LinkState::Unknown,
     }
-}
-
-/// A " (deleted)" suffix can be part of a real name, so the link count decides.
-/// Reading it asks the file's own filesystem, and the link text does not say
-/// which that is (a lazily unmounted one leaves a local looking path). So stat
-/// is called only once maps shows the executable on a local filesystem.
-fn exe_state(
-    target: Option<&Path>,
-    maps: impl FnOnce() -> Option<String>,
-    same_ns: bool,
-    mounts: &MountTable,
-    // (link count, inode) of what the magic link leads to
-    stat: impl FnOnce() -> Option<(u32, u64)>,
-) -> LinkState {
-    let Some(target) = target else {
-        return LinkState::Unknown;
-    };
-    let full = target.as_os_str().as_bytes();
-    let Some(path) = full.strip_suffix(DELETED) else {
-        return LinkState::Present;
-    };
-    // same_ns is false for containers and for other mount namespaces
-    if !same_ns || !mounts.is_safe(Path::new(OsStr::from_bytes(path))) {
-        return LinkState::Unknown;
-    }
-    let Some(inode) = maps().and_then(|maps| local_inode(&maps, full, mounts)) else {
-        return LinkState::Unknown;
-    };
-    match stat() {
-        Some((0, found)) if found == inode => LinkState::Deleted,
-        _ => LinkState::Unknown,
-    }
-}
-
-/// The inode mapped under this name, if every such mapping is of one file on a
-/// device that is mounted only as a local filesystem
-fn local_inode(maps: &str, path: &[u8], mounts: &MountTable) -> Option<u64> {
-    let mut found = None;
-    for line in maps.lines() {
-        // address perms offset major:minor inode, padding, path
-        let mut rest = line;
-        let mut fields = [""; 5];
-        for field in &mut fields {
-            (*field, rest) = rest.split_once(' ').unwrap_or((rest, ""));
-        }
-        if rest.trim_start_matches(' ').as_bytes() != path {
-            continue;
-        }
-        let file = (fields[3], fields[4].parse::<u64>().ok()?);
-        if *found.get_or_insert(file) != file {
-            return None;
-        }
-    }
-    let (device, inode) = found?;
-    let (major, minor) = device.split_once(':')?;
-    let device = format!(
-        "{}:{}",
-        u32::from_str_radix(major, 16).ok()?,
-        u32::from_str_radix(minor, 16).ok()?
-    );
-    let mut on_device = mounts
-        .mounts
-        .iter()
-        .filter(|m| m.device == device)
-        .peekable();
-    on_device.peek()?;
-    on_device
-        .all(|m| matches!(m.kind, MountKind::Local | MountKind::Tmpfs))
-        .then_some(inode)
-}
-
-fn link_and_inode(link: &Path) -> Option<(u32, u64)> {
-    let wanted = StatxFlags::NLINK | StatxFlags::INO;
-    let s = statx(CWD, link, AtFlags::STATX_DONT_SYNC, wanted).ok()?;
-    (s.stx_mask & wanted.bits() == wanted.bits()).then_some((s.stx_nlink, s.stx_ino))
 }
 
 const DIRECTORY: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
@@ -817,70 +737,4 @@ pub fn container_id(cgroup: &str) -> Option<String> {
         }
         None
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::collect::storage::Mount;
-
-    const TARGET: &str = "/opt/agent (deleted)";
-
-    fn mounts() -> MountTable {
-        let mount = |id, path: &str, kind, device: &str| Mount {
-            id,
-            parent_id: 0,
-            path: path.into(),
-            fs_type: String::new(),
-            kind,
-            device: device.into(),
-        };
-        MountTable {
-            mounts: vec![
-                mount(1, "/", MountKind::Local, "252:0"),
-                mount(2, "/nas", MountKind::Remote, "0:47"),
-            ],
-            proc_hides_pids: None,
-        }
-    }
-
-    fn maps(device: &str) -> Option<String> {
-        Some(format!("00-01 r-xp 00000000 {device} 7      {TARGET}\n"))
-    }
-
-    #[test]
-    fn the_file_is_never_reached_without_proof_of_a_local_filesystem() {
-        let never = || -> Option<(u32, u64)> { panic!("the file was reached") };
-        let state = |maps: Option<String>, same_ns| {
-            exe_state(Some(Path::new(TARGET)), || maps, same_ns, &mounts(), never)
-        };
-        for unproven in [
-            None,
-            Some(String::new()),
-            maps("00:2e"), // not mounted
-            maps("00:2f"), // remote
-            maps("bad"),
-        ] {
-            assert_eq!(state(unproven, true), LinkState::Unknown);
-        }
-        assert_eq!(state(maps("fc:00"), false), LinkState::Unknown);
-        assert_eq!(cwd_state(Some(Path::new(TARGET))), LinkState::Unknown);
-    }
-
-    #[test]
-    fn a_proven_local_file_is_decided_by_its_link_count() {
-        let state = |stat| {
-            exe_state(
-                Some(Path::new(TARGET)),
-                || maps("fc:00"),
-                true,
-                &mounts(),
-                || stat,
-            )
-        };
-        assert_eq!(state(Some((0, 7))), LinkState::Deleted);
-        assert_eq!(state(Some((1, 7))), LinkState::Unknown);
-        assert_eq!(state(Some((0, 8))), LinkState::Unknown);
-        assert_eq!(state(None), LinkState::Unknown);
-    }
 }

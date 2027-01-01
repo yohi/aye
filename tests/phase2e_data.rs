@@ -18,7 +18,7 @@ use std::{
     cell::RefCell,
     collections::BTreeSet,
     fs::File,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -439,22 +439,8 @@ fn deleted_link(f: &FakeRoot, pid: u32, name: &str) -> File {
     let suffixed = PathBuf::from(format!("{} (deleted)", real.display()));
     let rel = format!("home/gone-{pid}-{name} (deleted)");
     f.link(&rel, format!("/proc/self/fd/{}", held.as_raw_fd()));
-    f.link(&format!("proc/{pid}/{name}"), &suffixed);
-    if name == "exe" {
-        maps(f, pid, "08:01", held.metadata().unwrap().ino(), &suffixed);
-    }
+    f.link(&format!("proc/{pid}/{name}"), suffixed);
     held
-}
-
-/// The mapping of the executable, on the device of the fixture's "/" (8:1)
-fn maps(f: &FakeRoot, pid: u32, device: &str, inode: u64, path: &Path) {
-    f.write(
-        &format!("proc/{pid}/maps"),
-        &format!(
-            "55d000-55e000 r-xp 00000000 {device} {inode}          {}\n",
-            path.display()
-        ),
-    );
 }
 
 fn scan(f: &FakeRoot) -> AgentList {
@@ -473,7 +459,7 @@ fn claude(pid: u32) -> ProcSpec {
 }
 
 #[test]
-fn a_deleted_suffix_alone_is_not_proof() {
+fn no_suffixed_link_is_reported_as_deleted() {
     let f = FakeRoot::new();
     f.write("home/kept (deleted)", "");
     std::fs::create_dir(f.path("home/dir (deleted)")).unwrap();
@@ -496,8 +482,8 @@ fn a_deleted_suffix_alone_is_not_proof() {
         states,
         [
             (Unknown, Unknown),
-            // a deleted cwd cannot be checked without touching it
-            (Deleted, Unknown),
+            // really removed, but that cannot be checked without touching it
+            (Unknown, Unknown),
             (Unknown, Unknown),
             (Present, Present)
         ]
@@ -534,42 +520,6 @@ fn deleted_links_are_not_checked_across_namespaces_containers_or_unsafe_mounts()
             .agents
             .iter()
             .all(|a| a.workdir_state == LinkState::Unknown)
-    );
-}
-
-#[test]
-fn a_deleted_executable_needs_proof_that_it_is_on_a_local_filesystem() {
-    let f = FakeRoot::new();
-    let mut held = Vec::new();
-    for pid in 1..=6 {
-        f.proc(claude(pid));
-        held.push(deleted_link(&f, pid, "exe"));
-    }
-    let ino = |n: usize| held[n].metadata().unwrap().ino();
-    let path = |pid: u32| std::fs::read_link(f.path(&format!("proc/{pid}/exe"))).unwrap();
-    // a filesystem that mountinfo does not list, as after a lazy unmount
-    maps(&f, 2, "00:2f", ino(1), &path(2));
-    // a listed filesystem that is not local
-    maps(&f, 3, "00:09", ino(2), &path(3));
-    // no mapping to go by
-    std::fs::remove_file(f.path("proc/4/maps")).unwrap();
-    // the link leads somewhere else than what is mapped
-    maps(&f, 5, "08:01", ino(4) + 1, &path(5));
-    // one of the mappings of that name is elsewhere
-    let local = std::fs::read_to_string(f.path("proc/6/maps")).unwrap();
-    f.write(
-        "proc/6/maps",
-        &format!("{local}{}", local.replace("08:01", "00:2f")),
-    );
-    f.write(
-        "proc/self/mountinfo",
-        &format!("{MOUNTS}3 1 0:9 / /nas rw - nfs4 h:/ rw\n"),
-    );
-    let states: Vec<_> = scan(&f).agents.iter().map(|a| a.exe_state).collect();
-    use LinkState::*;
-    assert_eq!(
-        states,
-        [Deleted, Unknown, Unknown, Unknown, Unknown, Unknown]
     );
 }
 
@@ -716,11 +666,11 @@ fn tree_cpu_uses_the_previous_sample_and_unreadable_processes_make_it_partial() 
 const DAY: u64 = 86_400;
 
 fn candidate(cpu: Option<f64>) -> Agent {
-    let mut a = agent(5, AgentKind::Claude, cpu, 1127, Project::Deleted);
+    let mut a = agent(5, AgentKind::Claude, cpu, 1127, Project::Home);
     a.ppid = 1;
     a.has_tty = false;
-    a.exe_state = LinkState::Deleted;
-    a.workdir_state = LinkState::Deleted;
+    a.exe_state = LinkState::Unknown;
+    a.workdir_state = LinkState::Unknown;
     a.lifetime_cpu_percent = Some(99.0);
     a.elapsed_secs = Observed::ok(65 * DAY, "proc", at(0));
     a
@@ -767,7 +717,7 @@ impl Agents {
 }
 
 #[test]
-fn a_65_day_deleted_agent_is_a_candidate_on_the_first_scan() {
+fn a_65_day_detached_busy_agent_is_a_candidate_on_the_first_scan() {
     let f = FakeRoot::new();
     let hz = rustix::param::clock_ticks_per_second();
     let page = rustix::param::page_size() as u64;
@@ -779,22 +729,23 @@ fn a_65_day_deleted_agent_is_a_candidate_on_the_first_scan() {
         rss_pages: (11 << 30) / 10 / page,
         ..claude(5)
     });
-    let _held = (deleted_link(&f, 5, "exe"), deleted_link(&f, 5, "cwd"));
     let l = scan(&f);
     let mut a = Agents::new();
     a.see(&Observed::ok(l, "proc", at(0)), 0);
     let n = a.stale().expect("candidate");
     assert_eq!(n.severity, Severity::Warning);
+    assert!(n.summary.contains("deletion unconfirmed"), "{}", n.summary);
     let text = n.evidence.join("\n");
     assert!(text.contains("lifetime average CPU 100%"), "{text}");
     assert!(!text.contains("observed by Aye"), "{text}");
     assert!(text.contains("PPID 1") && text.contains("no controlling terminal"));
     assert!(text.contains("RSS 1.1G"), "{text}");
+    assert!(!text.contains("deleted"), "{text}");
     assert_eq!(n.evidence.last().unwrap(), "Manual inspection recommended");
 }
 
 #[test]
-fn each_stale_rule_is_required() {
+fn each_candidate_rule_is_required() {
     let stale = |change: fn(&mut Agent)| {
         let mut agent = candidate(Some(0.0));
         change(&mut agent);
@@ -803,28 +754,83 @@ fn each_stale_rule_is_required() {
         a.stale().is_some()
     };
     assert!(stale(|_| {}));
-    assert!(stale(|a| a.exe_state = LinkState::Present));
-    assert!(stale(|a| a.workdir_state = LinkState::Present));
-    // normal long running daemon, PPID 1 only
-    assert!(!stale(|a| {
-        a.exe_state = LinkState::Present;
-        a.workdir_state = LinkState::Present;
-    }));
     assert!(!stale(
         |a| a.elapsed_secs = Observed::ok(DAY - 1, "proc", at(0))
     ));
-    // deleted exe only / deleted cwd only, idle
+    assert!(!stale(|a| a.elapsed_secs = Observed::pending("proc")));
     assert!(!stale(|a| a.lifetime_cpu_percent = Some(49.0)));
+    assert!(!stale(|a| a.lifetime_cpu_percent = None));
+    assert!(!stale(|a| a.ppid = 2));
+    assert!(!stale(|a| a.has_tty = true));
+    // PPID 1 without a terminal alone is an ordinary daemon
     assert!(!stale(|a| {
-        a.lifetime_cpu_percent = None;
-        a.exe_state = LinkState::Present;
+        a.lifetime_cpu_percent = Some(0.0);
+        a.elapsed_secs = Observed::ok(60, "proc", at(0));
     }));
+}
+
+#[test]
+fn a_candidate_resolves_only_on_a_fresh_sign_that_a_condition_is_gone() {
+    use NoticeState::*;
+    let old = candidate(Some(0.0));
+    let after = |next: Observed<AgentList>| {
+        let mut a = Agents::new();
+        a.see(&list(vec![old.clone()]), 0);
+        a.see(&next, 2_000);
+        a.book
+            .list()
+            .into_iter()
+            .find(|n| {
+                n.kind == NoticeKind::StaleAgent
+                    && n.target
+                        == NoticeTarget::Agent {
+                            pid: 5,
+                            start_ticks: old.start_ticks,
+                        }
+            })
+            .unwrap()
+            .state
+    };
+    let with = |change: fn(&mut Agent)| {
+        let mut agent = candidate(Some(0.0));
+        change(&mut agent);
+        after(list(vec![agent]))
+    };
+    assert_eq!(with(|a| a.ppid = 2), Resolved);
+    assert_eq!(with(|a| a.has_tty = true), Resolved);
+    assert_eq!(with(|a| a.lifetime_cpu_percent = None), Unknown);
+    assert_eq!(
+        with(|a| a.elapsed_secs = Observed::pending("proc")),
+        Unknown
+    );
+    assert_eq!(after(Observed::unavailable("proc", reason::IO)), Unknown);
+    let mut partial = list(vec![]);
+    partial.value.as_mut().unwrap().unreadable = 1;
+    assert_eq!(after(partial), Unknown);
+    // the same PID with another start time inherits nothing
+    let mut reused = candidate(Some(0.0));
+    reused.start_ticks = 77;
+    reused.lifetime_cpu_percent = Some(0.0);
+    let mut a = Agents::new();
+    a.see(&list(vec![old.clone()]), 0);
+    a.see(&list(vec![reused]), 2_000);
+    assert!(a.stale().is_none());
+    assert_eq!(a.kinds(), [(NoticeKind::StaleAgent, Resolved)]);
 }
 
 #[test]
 fn observed_cpu_needs_120_continuous_seconds() {
     let mut agent = candidate(Some(95.0));
     agent.lifetime_cpu_percent = Some(1.0);
+    // PID reuse restarts the timer
+    let mut before = agent.clone();
+    before.start_ticks = 77;
+    let mut r = Agents::new();
+    for n in 0..30 {
+        r.see(&list(vec![before.clone()]), n * 5_000);
+    }
+    r.see(&list(vec![agent.clone()]), 150_000);
+    assert!(r.stale().is_none());
     let busy = list(vec![agent.clone()]);
     let mut a = Agents::new();
     let mut t = 0;
@@ -867,56 +873,33 @@ fn observed_cpu_needs_120_continuous_seconds() {
 }
 
 #[test]
-fn agent_notices_need_positive_evidence_to_resolve() {
+fn deletion_states_raise_no_notice_and_a_missing_path_stays_a_warning() {
     use {NoticeKind::*, NoticeState::*};
-    let mut deleted = candidate(Some(0.0));
-    deleted.lifetime_cpu_percent = Some(0.0);
+    let mut missing = candidate(Some(0.0));
+    missing.lifetime_cpu_percent = Some(0.0);
+    missing.exe_state = LinkState::Deleted;
+    missing.workdir_state = LinkState::Deleted;
     let mut a = Agents::new();
-    a.see(&list(vec![deleted.clone()]), 0);
-    // DeletedExecutable is Info, DeletedWorkdir is Warning
-    assert_eq!(
-        a.kinds(),
-        [(DeletedWorkdir, Active), (DeletedExecutable, Active)]
-    );
-    assert_eq!(a.book.list()[1].severity, Severity::Info);
+    a.see(&list(vec![missing.clone()]), 0);
+    assert!(a.kinds().is_empty());
 
-    let mut unknown = deleted.clone();
-    unknown.exe_state = LinkState::Unknown;
-    unknown.workdir_state = LinkState::Unknown;
+    missing.exe_state = LinkState::Unknown;
+    missing.workdir_state = LinkState::Unknown;
+    missing.project = Observed::ok(Project::Deleted, "proc", at(0));
+    a.see(&list(vec![missing.clone()]), 2_000);
+    assert_eq!(a.kinds(), [(DeletedWorkdir, Active)]);
+    let n = &a.book.list()[0];
+    assert!(n.summary.contains("path missing (deletion unconfirmed)"));
+
+    let mut unknown = missing.clone();
     unknown.project = Observed::unavailable("proc", reason::IO);
-    a.see(&list(vec![unknown]), 2_000);
-    assert!(a.kinds().iter().all(|(_, s)| *s == Unknown));
+    a.see(&list(vec![unknown]), 4_000);
+    assert_eq!(a.kinds(), [(DeletedWorkdir, Unknown)]);
 
-    a.see(&list(vec![deleted.clone()]), 4_000);
-    let mut partial = list(vec![]);
-    partial.value.as_mut().unwrap().unreadable = 1;
-    a.see(&partial, 6_000);
-    assert!(a.kinds().iter().all(|(_, s)| *s == Unknown));
-
-    a.see(&list(vec![deleted.clone()]), 8_000);
-    a.see(&Observed::unavailable("proc", reason::IO), 10_000);
-    assert!(a.kinds().iter().all(|(_, s)| *s == Unknown));
-
-    // PID reuse never inherits
-    let mut reused = deleted.clone();
-    reused.start_ticks = 77;
-    a.see(&list(vec![reused]), 12_000);
-    let states: Vec<_> = a
-        .book
-        .list()
-        .iter()
-        .map(|n| (n.target.clone(), n.state, n.first_observed_ms))
-        .collect();
-    assert_eq!(states.len(), 4);
-    assert!(states.iter().all(|(t, s, first)| match t {
-        NoticeTarget::Agent {
-            start_ticks: 77, ..
-        } => *s == Active && *first == at(12_000).unix_ms,
-        _ => *s == Resolved,
-    }));
-
-    a.see(&list(vec![]), 14_000);
-    assert!(a.kinds().iter().all(|(_, s)| *s == Resolved));
+    missing.workdir_state = LinkState::Present;
+    missing.project = Observed::ok(Project::Home, "proc", at(0));
+    a.see(&list(vec![missing]), 6_000);
+    assert_eq!(a.kinds(), [(DeletedWorkdir, Resolved)]);
 }
 
 #[test]
@@ -942,8 +925,13 @@ fn sustained_cpu_keeps_the_existing_rule() {
 #[test]
 fn the_store_publishes_notices_once_and_ages_them_to_unknown() {
     let f = FakeRoot::new();
-    f.proc(claude(5));
-    let _held = deleted_link(&f, 5, "exe");
+    let hz = rustix::param::clock_ticks_per_second();
+    f.write("proc/uptime", "100000.00 0.00\n");
+    f.proc(ProcSpec {
+        ppid: 1,
+        ticks: 90_000 * hz,
+        ..claude(5)
+    });
     let s = Server::unix(
         f.path("home/d.sock"),
         ok_json(r#"[{"Id":"aaa","Names":["/lab-g"],"State":"exited"}]"#),
@@ -959,7 +947,7 @@ fn the_store_publishes_notices_once_and_ages_them_to_unknown() {
         snapshot
             .notices
             .into_iter()
-            .find(|n| n.kind == NoticeKind::DeletedExecutable)
+            .find(|n| n.kind == NoticeKind::StaleAgent)
     };
     wait_until("notice", || ours().is_some());
     wait_until("containers", || store.snapshot().containers.value.is_some());
@@ -1020,11 +1008,13 @@ fn json_is_unchanged_and_doctor_reports_without_names() {
 }
 
 #[test]
-fn a_missing_workdir_still_warns_where_the_link_count_is_unverified() {
+fn a_missing_workdir_still_warns_without_claiming_a_deletion() {
     let kinds = |change: fn(&mut Agent)| {
         let mut agent = candidate(Some(0.0));
         agent.exe_state = LinkState::Present;
         agent.workdir_state = LinkState::Unknown;
+        agent.project = Observed::ok(Project::Deleted, "proc", at(0));
+        agent.lifetime_cpu_percent = Some(0.0);
         change(&mut agent);
         let mut a = Agents::new();
         a.see(&list(vec![agent]), 0);
@@ -1034,7 +1024,7 @@ fn a_missing_workdir_still_warns_where_the_link_count_is_unverified() {
     assert!(kinds(|_| {}).contains(&deleted));
     assert!(!kinds(|a| a.container_id = Some("c".into())).contains(&deleted));
     assert!(!kinds(|a| a.workdir_state = LinkState::Present).contains(&deleted));
-    // unconfirmed deletion is never evidence for a stale agent
+    // an unconfirmed deletion is no reason for a candidate by itself
     let stale = (NoticeKind::StaleAgent, NoticeState::Active);
     assert!(!kinds(|_| {}).contains(&stale));
 }
