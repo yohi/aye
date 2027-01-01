@@ -77,7 +77,7 @@ pub fn agent_rows(s: &Snapshot) -> Vec<Row<'_>> {
     rows
 }
 
-fn container_label(id: &str, names: &Observed<BTreeMap<String, String>>) -> String {
+pub(crate) fn container_label(id: &str, names: &Observed<BTreeMap<String, String>>) -> String {
     match names.value.as_ref().and_then(|n| n.get(id)) {
         Some(name) if names.status == Status::Stale => format!("{name}~"),
         Some(name) => name.clone(),

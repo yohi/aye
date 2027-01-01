@@ -260,7 +260,13 @@ fn repository_and_worktree_modes_keep_verified_groups_separate_and_open_details(
             Enter,
         ],
     );
-    assert_eq!(show(&app, &s, 120, 40).matches("40%").count(), 1);
+    let filtered = show(&app, &s, 120, 40);
+    let matching_rows = filtered
+        .lines()
+        .filter_map(|line| line.split('│').nth(1))
+        .filter(|cells| cells.contains("40%"))
+        .count();
+    assert_eq!(matching_rows, 1, "{filtered}");
 }
 
 #[test]
@@ -393,6 +399,7 @@ fn worktree_branch_column_does_not_show_agent_kinds_for_unverified_or_bare_rows(
     );
     for line in worktrees
         .lines()
+        .filter_map(|line| line.split('│').nth(1))
         .filter(|line| line.contains("Unknown #") || line.contains("Bare #"))
     {
         assert!(
@@ -894,7 +901,9 @@ fn system_storage_header_and_rows_share_order_at_wide_and_narrow_widths() {
         .expect("wide storage header");
     assert_eq!(
         wide_header
-            .trim_matches('│')
+            .split('│')
+            .nth(1)
+            .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
         ["MOUNT", "FILESYSTEM", "TOTAL", "USED", "FREE", "USE%"]
@@ -904,7 +913,9 @@ fn system_storage_header_and_rows_share_order_at_wide_and_narrow_widths() {
         .find(|line| line.contains("ext4"))
         .expect("root filesystem row");
     assert!(
-        root.trim_matches('│')
+        root.split('│')
+            .nth(1)
+            .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>()
             == ["/", "ext4", "100G", "41G", "59G", "41%"],
@@ -916,7 +927,9 @@ fn system_storage_header_and_rows_share_order_at_wide_and_narrow_widths() {
         .expect("remote filesystem row");
     assert_eq!(
         remote
-            .trim_matches('│')
+            .split('│')
+            .nth(1)
+            .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
         ["/nas", "nfs4", "unsup", "unsup", "unsup", "unsup"]

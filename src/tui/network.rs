@@ -2,10 +2,10 @@
 
 use super::{
     app::{App, Target},
-    item_page,
     widgets::{
-        Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, field, field_wrapped, list_regions, missing,
-        rest, scaled_plot, select_table, severity_style, status_style, table_row, worded,
+        Column, DIM, GRAPH, MEMORY_GRAPH, Page, Panel, field, field_wrapped, list_regions,
+        master_detail, missing, rest, scaled_plot, select_table, severity_style, status_style,
+        table_row, worded,
     },
 };
 use crate::{
@@ -14,10 +14,16 @@ use crate::{
     model::{Observed, Status},
     notices::{Notice, NoticeState, NoticeTarget},
     store::Snapshot,
-    view::{clean, fit_head, fmt_rate, short},
+    view::{active_warnings, clean, fmt_rate, notice_line, short},
 };
 use chrono::{DateTime, Local};
-use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::Style,
+    text::Line,
+    widgets::Paragraph,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetView {
@@ -172,6 +178,76 @@ fn push_history(page: &mut Page, s: &Snapshot, h: &History, boot_ms: u64) {
     });
 }
 
+fn interface_panel(i: &NetInterface, width: u16, full: bool, line_limit: usize) -> Panel {
+    let [speed, duplex, mtu] = link(i);
+    let mut lines = if full {
+        field_wrapped("Name:", i.name.clone(), width)
+    } else {
+        Vec::new()
+    };
+    lines.extend(field_wrapped(
+        "Type:",
+        format!(
+            "{}{} · state {}",
+            i.kind.name(),
+            if i.wireless { " (wireless)" } else { "" },
+            i.state.as_deref().map_or_else(|| "?".into(), clean)
+        ),
+        width,
+    ));
+    lines.extend(field_wrapped(
+        "Link:",
+        format!("speed {speed} · duplex {duplex} · MTU {mtu}"),
+        width,
+    ));
+    lines.extend(field_wrapped(
+        "Rate:",
+        format!(
+            "RX {} · TX {}",
+            rate(&i.rates, |r| r.rx_bps),
+            rate(&i.rates, |r| r.tx_bps)
+        ),
+        width,
+    ));
+    lines.push(Line::styled(
+        "Errors / Drops: cumulative since creation",
+        DIM,
+    ));
+    for (label, rx, tx) in [
+        ("Errors:", i.rx_errors, i.tx_errors),
+        ("Drops:", i.rx_drops, i.tx_drops),
+    ] {
+        lines.extend(field_wrapped(label, format!("RX {rx} · TX {tx}"), width));
+    }
+    lines.truncate(line_limit);
+    Panel::new(format!("Interface: {}", clean(&i.name)), lines)
+}
+
+fn active_panel(warnings: &[&Notice], line_limit: usize) -> Panel {
+    let shown = warnings
+        .len()
+        .min(3)
+        .min(line_limit.saturating_sub(usize::from(warnings.len() > line_limit)));
+    let mut lines: Vec<_> = warnings
+        .iter()
+        .take(shown)
+        .map(|n| Line::styled(clean(&notice_line(n)), severity_style(n.severity)))
+        .collect();
+    let remaining = warnings.len() - shown;
+    if remaining > 0 {
+        lines.push(Line::styled(
+            format!("+{remaining} more · v for Alerts"),
+            DIM,
+        ));
+    } else if lines.is_empty() {
+        lines.push(Line::styled(
+            "No active warnings from observed sources",
+            DIM,
+        ));
+    }
+    Panel::new("Active Alerts", lines)
+}
+
 pub(super) fn detail_page(
     area: Rect,
     s: &Snapshot,
@@ -179,49 +255,14 @@ pub(super) fn detail_page(
     boot_ms: u64,
     target: &Target,
 ) -> Option<Page> {
-    let width = area.width.saturating_sub(4);
-    let mut page = Page::new(area);
+    let mut page = Page::spaced(area);
+    let width = page.content_width();
     match target {
         Target::Interface(name) => {
             let i = interfaces(s).into_iter().find(|i| i.name == *name)?;
-            let [speed, duplex, mtu] = link(i);
-            let mut lines = field_wrapped(
-                "Type:",
-                format!(
-                    "{}{} · state {}",
-                    i.kind.name(),
-                    if i.wireless { " (wireless)" } else { "" },
-                    i.state.as_deref().map_or_else(|| "?".into(), clean)
-                ),
-                width,
-            );
-            lines.extend(field_wrapped(
-                "Link:",
-                format!("speed {speed} · duplex {duplex} · MTU {mtu}"),
-                width,
-            ));
-            lines.extend(field_wrapped(
-                "Rate:",
-                format!(
-                    "RX {} · TX {}",
-                    rate(&i.rates, |r| r.rx_bps),
-                    rate(&i.rates, |r| r.tx_bps)
-                ),
-                width,
-            ));
-            lines.extend(field_wrapped(
-                "Errors:",
-                format!("RX {} · TX {} (since creation)", i.rx_errors, i.tx_errors),
-                width,
-            ));
-            lines.extend(field_wrapped(
-                "Drops:",
-                format!("RX {} · TX {} (since creation)", i.rx_drops, i.tx_drops),
-                width,
-            ));
-            page.row([1], |_| {
-                [Panel::new(format!("Interface: {}", clean(&i.name)), lines)]
-            });
+            page.row([1], |[width]| [interface_panel(i, width, true, usize::MAX)]);
+            // Full detail is a separate page, including the shared history
+            // so it remains reachable when the list view is too short.
             push_history(&mut page, s, h, boot_ms);
         }
         Target::Notice(kind, target) => {
@@ -275,9 +316,51 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
 }
 
 fn draw_interfaces(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &App, boot_ms: u64) {
-    let [head, table, preview] = list_regions(area, 1.min(area.height));
+    let history = if area.height >= 16 && s.network.value.is_some() {
+        5
+    } else {
+        0
+    };
+    let [head, totals, main] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(history),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
     f.render_widget(view_line(s, app), head);
+    if history > 0 {
+        history_page(totals, s, h, boot_ms).draw(f.buffer_mut(), 0);
+    }
     let list = interfaces(s);
+    let [_, table, preview] = list_regions(main, 0, list.len());
+    if !preview.is_empty() {
+        let mut page = Page::spaced(preview);
+        let together = master_detail(main).is_some();
+        let warnings: Vec<_> = if together {
+            active_warnings(&s.notices).collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(interface) = list.get(app.selected.unwrap_or(0)) {
+            let line_limit = if warnings.is_empty() {
+                usize::MAX
+            } else {
+                // Reserve an alert panel with one warning and, when needed, one
+                // line for the rest. Leave extra room for alerts if the interface fits.
+                let alert_height = 3 + usize::from(warnings.len() > 1);
+                page.remaining_panel_lines()
+                    .saturating_sub(alert_height + page.row_gap())
+            };
+            page.row([1], |[width]| {
+                [interface_panel(interface, width, false, line_limit)]
+            });
+        }
+        let alert_lines = page.remaining_panel_lines();
+        if together && alert_lines > 0 {
+            page.row([1], |_| [active_panel(&warnings, alert_lines)]);
+        }
+        page.draw(f.buffer_mut(), 0);
+    }
     if list.is_empty() {
         let message = match &s.network.value {
             Some(_) => "No interfaces reported".into(),
@@ -287,14 +370,6 @@ fn draw_interfaces(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
         f.render_widget(Paragraph::new(lines), table);
         return;
     }
-    let history = u16::from(table.height >= 13) * 5;
-    let [totals, table] = ratatui::layout::Layout::vertical([
-        ratatui::layout::Constraint::Length(history),
-        ratatui::layout::Constraint::Fill(1),
-    ])
-    .areas(table);
-    history_page(totals, s, h, boot_ms).draw(f.buffer_mut(), 0);
-
     let width = table.width.saturating_sub(4);
     let rates = if width >= 40 { 10 } else { 0 };
     let state = if width >= 28 { 7 } else { 0 };
@@ -306,7 +381,7 @@ fn draw_interfaces(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
         width,
         &[8, state, rates, rates, speed, duplex, mtu, errors, errors],
     )
-    .min(18);
+    .min(22);
     let columns = [
         Column::text("INTERFACE", name),
         Column::text("TYPE", 8),
@@ -339,7 +414,7 @@ fn draw_interfaces(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
             table_row(
                 &columns,
                 [
-                    (fit_head(&n.name, name).as_str(), Style::default()),
+                    (n.name.as_str(), Style::default()),
                     (n.kind.name(), DIM),
                     (n.state.as_deref().unwrap_or("?"), Style::default()),
                     (&rate(&n.rates, |r| r.rx_bps), style),
@@ -359,10 +434,6 @@ fn draw_interfaces(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &A
             )
         },
     );
-    let target = Target::Interface(list[selected.unwrap_or(0)].name.clone());
-    if let Some(page) = item_page(preview, s, h, boot_ms, app.screen, &target) {
-        page.draw(f.buffer_mut(), 0);
-    }
 }
 
 /// Whether the sources of the notices could be observed
@@ -379,7 +450,9 @@ fn sources(s: &Snapshot) -> String {
 }
 
 fn draw_alerts(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &App, boot_ms: u64) {
-    let [head, table, preview] = list_regions(area, 3.min(area.height.saturating_sub(2)));
+    let list = notices(s, app);
+    let [head, table, preview] =
+        list_regions(area, 3.min(area.height.saturating_sub(2)), list.len());
     let count = |state| s.notices.iter().filter(|n| n.state == state).count();
     let filter = match (app.filtering, app.notice_filter.is_empty()) {
         (true, _) => format!("/{}_", clean(&app.notice_filter)),
@@ -398,7 +471,6 @@ fn draw_alerts(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &App, 
         Line::styled(sources(s), DIM),
     ];
     f.render_widget(Paragraph::new(lines), head);
-    let list = notices(s, app);
     if list.is_empty() {
         let message = if s.notices.is_empty() {
             "No notices from the observed sources"
@@ -410,10 +482,10 @@ fn draw_alerts(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &App, 
         return;
     }
     let width = table.width.saturating_sub(4);
-    let kind = if width >= 56 { 18 } else { 0 };
+    let kind = if width >= 62 { 18 } else { 0 };
     let state = if width >= 28 { 8 } else { 0 };
     let last = if width >= 100 { 14 } else { 0 };
-    let summary = rest(width, &[4, state, kind, last]);
+    let summary = rest(width, &[4, state, kind, last]).min(62);
     let columns = [
         Column::text("SEV", 4),
         Column::text("STATE", state),
@@ -450,7 +522,9 @@ fn draw_alerts(f: &mut Frame, area: Rect, s: &Snapshot, h: &History, app: &App, 
     );
     let n = list[selected.unwrap_or(0)];
     let target = Target::Notice(n.kind, n.target.clone());
-    if let Some(page) = item_page(preview, s, h, boot_ms, app.screen, &target) {
+    if !preview.is_empty()
+        && let Some(page) = detail_page(preview, s, h, boot_ms, &target)
+    {
         page.draw(f.buffer_mut(), 0);
     }
 }

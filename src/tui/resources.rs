@@ -24,7 +24,11 @@ use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) fn system_page(area: Rect, s: &Snapshot) -> Page {
-    let mut page = Page::new(area);
+    let mut page = if area.width >= super::widgets::DETAIL_WIDTH {
+        Page::spaced(area)
+    } else {
+        Page::new(area)
+    };
     let system = Panel::new(
         "System",
         vec![
@@ -54,8 +58,18 @@ pub(super) fn system_page(area: Rect, s: &Snapshot) -> Page {
         page.row([1], |_| [memory]);
         page.row([1], |[gpu_width]| [gpu(s, gpu_width)]);
     }
-    page.row([1], |[width]| [storage(s, width, false)]);
-    observe::system_panels(&mut page, s);
+    if area.width >= STANDARD {
+        page.row([1, 1], |[mounts, devices]| {
+            [
+                storage(s, mounts, false),
+                observe::storage_devices(s, devices),
+            ]
+        });
+    } else {
+        page.row([1], |[width]| [storage(s, width, false)]);
+        page.row([1], |[width]| [observe::storage_devices(s, width)]);
+    }
+    observe::system_panels(&mut page, s, area.width >= STANDARD);
     page
 }
 

@@ -78,7 +78,15 @@ fn chrome_rows(width: u16, height: u16, has_alert: bool) -> (u16, u16, u16) {
 
 fn body_height(width: u16, height: u16, has_alert: bool) -> u16 {
     let (tabs, help, alert) = chrome_rows(width, height, has_alert);
-    height.saturating_sub(1 + tabs + help + alert)
+    let [after_title, after_tabs] = chrome_gaps(width, height);
+    height.saturating_sub(1 + tabs + help + alert + after_title + after_tabs)
+}
+
+fn chrome_gaps(width: u16, height: u16) -> [u16; 2] {
+    [
+        u16::from(width >= widgets::WIDE_DETAIL_WIDTH && height >= 46),
+        u16::from(width >= widgets::DETAIL_WIDTH && height >= 38),
+    ]
 }
 
 /// Number key, name, and the short label for narrow terminals
@@ -123,9 +131,12 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
     let pinned = pinned_notice(&s.notices);
     let (tabs_height, help_height, alert_height) =
         chrome_rows(area.width, area.height, pinned.is_some());
-    let [title_row, tabs_row, body, help_row, alert_row] = Layout::vertical([
+    let [after_title, after_tabs] = chrome_gaps(area.width, area.height);
+    let [title_row, _, tabs_row, _, body, help_row, alert_row] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(after_title),
         Constraint::Length(tabs_height),
+        Constraint::Length(after_tabs),
         Constraint::Fill(1),
         Constraint::Length(help_height),
         Constraint::Length(alert_height),
@@ -194,29 +205,34 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
     }
     if help_height > 0 {
         let guide = if app.filtering {
-            "Type to filter  Enter Apply  Esc Clear"
+            if area.width >= 40 {
+                "Type to filter  Enter Apply  Esc Clear"
+            } else {
+                "Enter Apply  Esc Clear"
+            }
         } else if app.detail.is_some() || app.group_detail.is_some() || app.open.is_some() {
-            "↑↓ j/k Scroll details  Esc Back  q Quit"
+            "↑↓ j/k Scroll details  Esc Back"
         } else {
             match app.screen {
                 Screen::Agents => {
-                    "v View  s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Back  q Quit"
+                    "v View  s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Overview"
                 }
                 Screen::System | Screen::Resources => {
-                    "Tab / 1-8 Switch  ↑↓ j/k Scroll  Esc Overview  q Quit"
+                    "Tab / 1-8 Switch  ↑↓ j/k Scroll  Esc Overview"
                 }
-                Screen::Llms => "Tab / 1-8 Switch  ↑↓ j/k Select model  Esc Overview  q Quit",
-                Screen::Services => {
-                    "s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Back  q Quit"
-                }
-                Screen::Projects => "s Sort  ↑↓ j/k Select  Enter Details  Esc Back  q Quit",
+                Screen::Llms => "Tab / 1-8 Switch  ↑↓ j/k Select model  Esc Overview",
+                Screen::Services => "s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Overview",
+                Screen::Projects => "s Sort  ↑↓ j/k Select  Enter Details  Esc Overview",
                 Screen::Network if app.net_view == NetView::Alerts => {
-                    "v View  s Sort  / Filter  ↑↓ j/k Select  Enter Details  q Quit"
+                    "v View  s Sort  / Filter  ↑↓ j/k Select  Enter Details  Esc Overview"
                 }
-                Screen::Network => "v View  ↑↓ j/k Select  Enter Details  Esc Back  q Quit",
-                Screen::Overview => "Tab / 1-8 Switch  ↑↓ j/k Select  Enter Open  q Quit",
+                Screen::Network => "v View  ↑↓ j/k Select  Enter Details  Esc Overview",
+                Screen::Overview => "Tab / 1-8 Switch  ↑↓ j/k Select  Enter Open",
             }
         };
+        let quit = if app.filtering { "" } else { "  q Quit" };
+        let room = usize::from(help_row.width).saturating_sub(quit.len());
+        let guide = format!("{}{quit}", fit_head(guide, room));
         f.render_widget(Paragraph::new(guide).style(DIM), help_row);
     }
     if alert_height > 0
@@ -244,8 +260,8 @@ pub fn draw(f: &mut Frame, s: &Snapshot, h: &History, app: &app::App, now: Stamp
                 .and_then(|target| item_page(body, s, h, now.boot_ms, app.screen, target));
             match (opened, app.screen) {
                 (Some(page), _) => page.draw(f.buffer_mut(), top),
-                (None, Screen::Services) => services::draw(f, body, s, h, app, now.boot_ms),
-                (None, Screen::Projects) => projects::draw(f, body, s, h, app, now.boot_ms),
+                (None, Screen::Services) => services::draw(f, body, s, app),
+                (None, Screen::Projects) => projects::draw(f, body, s, app),
                 (None, _) => network::draw(f, body, s, h, app, now.boot_ms),
             }
         }

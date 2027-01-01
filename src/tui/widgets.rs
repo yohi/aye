@@ -13,12 +13,12 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub(super) const DIM: Style = Style::new().fg(Color::Rgb(170, 188, 199));
+pub(super) const DIM: Style = Style::new().fg(Color::Rgb(183, 199, 210));
 pub(super) const GRAPH: Style = Style::new().fg(Color::Cyan);
 pub(super) const MEMORY_GRAPH: Style = Style::new().fg(Color::Rgb(95, 174, 237));
 pub(super) const ACCENT: Style = Style::new().fg(Color::Rgb(34, 211, 201));
 pub(super) const WARN: Style = Style::new().fg(Color::Yellow);
-pub(super) const ERROR: Style = Style::new().fg(Color::Red);
+pub(super) const ERROR: Style = Style::new().fg(Color::Rgb(255, 108, 120));
 pub(super) const SELECTED: Style = Style::new()
     .fg(Color::Rgb(7, 23, 31))
     .bg(Color::Rgb(34, 211, 201))
@@ -26,6 +26,8 @@ pub(super) const SELECTED: Style = Style::new()
 pub(super) const BORDER: Style = Style::new().fg(Color::Rgb(94, 137, 158));
 pub(super) const STANDARD: u16 = 96;
 pub(super) const WIDE: u16 = 136;
+pub(super) const DETAIL_WIDTH: u16 = 120;
+pub(super) const WIDE_DETAIL_WIDTH: u16 = 160;
 
 pub(super) const DISK_WARN_PERCENT: f64 = 80.0;
 
@@ -79,20 +81,23 @@ pub(super) fn bar(percent: f64, width: usize) -> (String, Style) {
     (solid.repeat(filled) + &empty.repeat(width - filled), style)
 }
 
-/// 見出し付きの枠。内側の左右を1桁ずつ空ける
-pub(super) fn boxed(title: &str, width: u16) -> Block<'static> {
+fn padded_box(title: &str, width: u16, padding: Padding) -> Block<'static> {
     let room = usize::from(width.saturating_sub(4));
     let title = format!("─ {} ", fit_head(title, room).trim_end());
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .padding(Padding::horizontal(1))
+        .padding(padding)
         .border_style(BORDER)
         .title_style(ACCENT.add_modifier(Modifier::BOLD));
     if room > 0 { block.title(title) } else { block }
 }
 
 pub(super) fn panel(buf: &mut Buffer, area: Rect, title: &str) -> Rect {
-    let block = boxed(title, area.width);
+    padded_panel(buf, area, title, Padding::horizontal(1))
+}
+
+pub(super) fn padded_panel(buf: &mut Buffer, area: Rect, title: &str, padding: Padding) -> Rect {
+    let block = padded_box(title, area.width, padding);
     let inner = block.inner(area);
     block.render(area, buf);
     inner
@@ -100,8 +105,25 @@ pub(super) fn panel(buf: &mut Buffer, area: Rect, title: &str) -> Rect {
 
 pub(super) fn columns<const N: usize>(area: Rect, weights: [u16; N]) -> [Rect; N] {
     Layout::horizontal(weights.map(Constraint::Fill))
-        .spacing(1)
+        .spacing(if area.width >= WIDE_DETAIL_WIDTH {
+            2
+        } else {
+            1
+        })
         .areas(area)
+}
+
+pub(super) fn detail_padding(width: u16) -> u16 {
+    if width >= 56 { 2 } else { 1 }
+}
+
+pub(super) fn detail_panel(buf: &mut Buffer, area: Rect, title: &str) -> Rect {
+    padded_panel(
+        buf,
+        area,
+        title,
+        Padding::horizontal(detail_padding(area.width)),
+    )
 }
 
 pub(super) fn field(label: &str, value: String) -> Line<'static> {
@@ -194,7 +216,8 @@ pub(super) fn table_row<'a>(
 }
 
 pub(super) fn table_header(columns: &[Column]) -> Line<'static> {
-    table_row(columns, columns.iter().map(|c| (c.label, ACCENT)))
+    let heading = ACCENT.add_modifier(Modifier::BOLD);
+    table_row(columns, columns.iter().map(|c| (c.label, heading)))
 }
 
 pub(super) fn list_row(buf: &mut Buffer, inner: Rect, y: u16, text: Line<'_>, selected: bool) {
@@ -327,19 +350,53 @@ pub(super) fn severity_style(severity: Severity) -> Style {
     }
 }
 
-/// A list screen: header lines, the table, and the start of the selected item's details
-pub(super) fn list_regions(area: Rect, header: u16) -> [Rect; 3] {
-    let preview = if area.height >= 14 {
-        (area.height * 2 / 5).min(11)
+/// Horizontal space only helps if there is room for a table header and detail fields.
+pub(super) fn master_detail(area: Rect) -> Option<[Rect; 2]> {
+    (area.width >= DETAIL_WIDTH && area.height >= 9).then(|| {
+        let weights = if area.width >= WIDE_DETAIL_WIDTH {
+            [5, 4]
+        } else {
+            [3, 2]
+        };
+        columns(area, weights)
+    })
+}
+
+/// Header, table and preview. Stack them in compact terminals.
+pub(super) fn list_regions(area: Rect, header: u16, count: usize) -> [Rect; 3] {
+    let [head, main] =
+        Layout::vertical([Constraint::Length(header), Constraint::Fill(1)]).areas(area);
+    if let Some([table, preview]) = master_detail(main) {
+        return [head, table, preview];
+    }
+    let preview = if main.height >= 11 {
+        (main.height * 2 / 5).min(9)
     } else {
         0
     };
-    Layout::vertical([
-        Constraint::Length(header),
-        Constraint::Fill(1),
+    let table = table_area(
+        Rect {
+            height: main.height - preview,
+            ..main
+        },
+        count,
+    );
+    let [table, preview, _] = Layout::vertical([
+        Constraint::Length(table.height),
         Constraint::Length(preview),
+        Constraint::Fill(1),
     ])
-    .areas(area)
+    .areas(main);
+    [head, table, preview]
+}
+
+/// A table uses only as many rows as its entries, header and border need.
+pub(super) fn table_area(area: Rect, count: usize) -> Rect {
+    let natural = u16::try_from(count.saturating_add(3).max(5)).unwrap_or(u16::MAX);
+    Rect {
+        height: area.height.min(natural),
+        ..area
+    }
 }
 
 /// A boxed table that keeps the selected row in view. Without a box when very short.
@@ -352,6 +409,7 @@ pub(super) fn select_table(
     selected: Option<usize>,
     row: impl Fn(usize) -> Line<'static>,
 ) {
+    let area = table_area(area, count);
     let mut inner = if area.height >= 5 {
         panel(buf, area, title)
     } else {
@@ -401,6 +459,8 @@ pub(super) struct Page {
     area: Rect,
     height: u16,
     panels: Vec<(Rect, Panel)>,
+    inset: u16,
+    gap: u16,
 }
 
 impl Page {
@@ -409,7 +469,22 @@ impl Page {
             area,
             height: 0,
             panels: Vec::new(),
+            inset: 1,
+            gap: 0,
         }
+    }
+
+    /// Breathing room for detail panels; dense tables and resource plots use `new`.
+    pub fn spaced(area: Rect) -> Self {
+        Self {
+            inset: detail_padding(area.width),
+            gap: u16::from(area.width >= 56 && area.height >= 16),
+            ..Self::new(area)
+        }
+    }
+
+    pub fn content_width(&self) -> u16 {
+        self.area.width.saturating_sub(2 + 2 * self.inset)
     }
 
     pub fn row<const N: usize>(
@@ -417,9 +492,14 @@ impl Page {
         weights: [u16; N],
         build: impl FnOnce([u16; N]) -> [Panel; N],
     ) {
-        let row = Rect::new(self.area.x, self.height, self.area.width, 1);
+        let y = if self.height == 0 {
+            0
+        } else {
+            self.height.saturating_add(self.gap)
+        };
+        let row = Rect::new(self.area.x, y, self.area.width, 1);
         let rects = columns(row, weights);
-        let panels = build(rects.map(|rect| rect.width.saturating_sub(4)));
+        let panels = build(rects.map(|rect| rect.width.saturating_sub(2 + 2 * self.inset)));
         let height = panels
             .iter()
             .map(|panel| panel.lines.len())
@@ -427,17 +507,29 @@ impl Page {
             .unwrap_or(0);
         let height = u16::try_from(height + 2)
             .unwrap_or(u16::MAX)
-            .min(u16::MAX - self.height);
+            .min(u16::MAX - y);
         self.panels
             .extend(rects.into_iter().zip(panels).map(|(mut rect, panel)| {
-                rect.height = height;
+                rect.height = u16::try_from(panel.lines.len() + 2)
+                    .unwrap_or(u16::MAX)
+                    .min(height);
                 (rect, panel)
             }));
-        self.height += height;
+        self.height = y + height;
     }
 
     pub fn height(&self) -> usize {
         usize::from(self.height)
+    }
+
+    pub fn row_gap(&self) -> usize {
+        usize::from(self.gap)
+    }
+
+    /// Remaining body lines after reserving the next panel's gap and borders.
+    pub fn remaining_panel_lines(&self) -> usize {
+        let gap = if self.height == 0 { 0 } else { self.row_gap() };
+        usize::from(self.area.height).saturating_sub(self.height() + gap + 2)
     }
 
     pub fn draw(self, buf: &mut Buffer, top: usize) {
@@ -457,10 +549,13 @@ impl Page {
                 borders |= Borders::BOTTOM;
             }
             let visible = Rect::new(rect.x, self.area.y + start - top, rect.width, end - start);
-            let mut block = boxed(&panel.title, rect.width).borders(borders);
-            if !borders.contains(Borders::TOP) {
-                block = boxed("", 0).borders(borders);
-            }
+            let width = if borders.contains(Borders::TOP) {
+                rect.width
+            } else {
+                0
+            };
+            let block =
+                padded_box(&panel.title, width, Padding::horizontal(self.inset)).borders(borders);
             let inner = block.inner(visible);
             block.render(visible, buf);
             let skip = start.saturating_sub(rect.y + 1);
@@ -550,7 +645,10 @@ mod tests {
     fn status_style_distinguishes_warning_and_non_warning_states() {
         assert_eq!(status_style(Status::Pending).fg, Some(Color::Cyan));
         assert_eq!(status_style(Status::Stale).fg, Some(Color::Yellow));
-        assert_eq!(status_style(Status::Unavailable).fg, Some(Color::Red));
+        assert_eq!(
+            status_style(Status::Unavailable).fg,
+            Some(Color::Rgb(255, 108, 120))
+        );
         assert_eq!(status_style(Status::Unsupported), DIM);
         assert_eq!(status_style(Status::Unknown).fg, Some(Color::Magenta));
         assert_eq!(status_style(Status::Ok).fg, Some(Color::Rgb(34, 211, 201)));

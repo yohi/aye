@@ -85,32 +85,14 @@ fn watts(s: &Snapshot) -> Observed<f64> {
 
 /// Overview line(s). Empty until something has been observed.
 pub(super) fn summary(s: &Snapshot, width: u16) -> Vec<Line<'static>> {
-    let waiting = [
-        s.disks.status,
-        s.network.status,
-        s.thermal.status,
-        s.power.status,
-    ]
-    .iter()
-    .all(|&status| status == Status::Pending);
-    if waiting {
+    let Some([read, write, rx, tx, temperature, power]) = summary_values(s) else {
         return Vec::new();
-    }
-    let rate = |o: Observed<f64>| worded(&o, |v| fmt_rate(*v));
+    };
     let width = usize::from(width);
     let pair = |first: String, second: String| packed(vec![first, second], " ", width);
-    let mut io = pair(
-        format!("Disk R {}", rate(disk_total(s, |r| r.read_bps))),
-        format!("W {}", rate(disk_total(s, |r| r.write_bps))),
-    );
-    io.extend(pair(
-        format!("Net RX {}", rate(net_total(s, |r| r.rx_bps))),
-        format!("TX {}", rate(net_total(s, |r| r.tx_bps))),
-    ));
-    let heat = vec![
-        format!("CPU {}", worded(&temperature(s), fmt_celsius)),
-        format!("Pkg {}", worded(&watts(s), fmt_watts)),
-    ];
+    let mut io = pair(format!("Disk R {read}"), format!("W {write}"));
+    io.extend(pair(format!("Net RX {rx}"), format!("TX {tx}")));
+    let heat = vec![format!("CPU {temperature}"), format!("Pkg {power}")];
     let joined = format!("{} · {}", io.join(" · "), heat.join(" · "));
     let lines = if joined.width() <= width {
         vec![joined]
@@ -120,6 +102,28 @@ pub(super) fn summary(s: &Snapshot, width: u16) -> Vec<Line<'static>> {
         lines
     };
     lines.into_iter().map(Line::raw).collect()
+}
+
+pub(super) fn summary_values(s: &Snapshot) -> Option<[String; 6]> {
+    let waiting = [
+        s.disks.status,
+        s.network.status,
+        s.thermal.status,
+        s.power.status,
+    ]
+    .iter()
+    .all(|&status| status == Status::Pending);
+    let rate = |o: Observed<f64>| worded(&o, |v| fmt_rate(*v));
+    (!waiting).then(|| {
+        [
+            rate(disk_total(s, |r| r.read_bps)),
+            rate(disk_total(s, |r| r.write_bps)),
+            rate(net_total(s, |r| r.rx_bps)),
+            rate(net_total(s, |r| r.tx_bps)),
+            worded(&temperature(s), fmt_celsius),
+            worded(&watts(s), fmt_watts),
+        ]
+    })
 }
 
 /// Joins parts into as few lines as fit the width. A part is never cut.
@@ -480,15 +484,23 @@ fn interface_table(s: &Snapshot, width: u16) -> Panel {
     Panel::new("Network Interfaces", lines)
 }
 
-pub(super) fn system_panels(page: &mut Page, s: &Snapshot) {
-    page.row([1], |[width]| [storage_devices(s, width)]);
-    page.row([1], |[width]| [network_details(s, width)]);
-    page.row([1], |[width]| [frequency_policies(s, width)]);
-    page.row([1], |[width]| [sensor_list(s, width)]);
-    page.row([1], |[width]| [power_domains(s, width)]);
+pub(super) fn system_panels(page: &mut Page, s: &Snapshot, parallel: bool) {
+    if parallel {
+        page.row([1, 1], |[net, freq]| {
+            [network_details(s, net), frequency_policies(s, freq)]
+        });
+        page.row([1, 1], |[sensors, power]| {
+            [sensor_list(s, sensors), power_domains(s, power)]
+        });
+    } else {
+        page.row([1], |[width]| [network_details(s, width)]);
+        page.row([1], |[width]| [frequency_policies(s, width)]);
+        page.row([1], |[width]| [sensor_list(s, width)]);
+        page.row([1], |[width]| [power_domains(s, width)]);
+    }
 }
 
-fn storage_devices(s: &Snapshot, width: u16) -> Panel {
+pub(super) fn storage_devices(s: &Snapshot, width: u16) -> Panel {
     let lines = match &s.disks.value {
         None => vec![Line::raw(missing(&s.disks))],
         Some(report) => report

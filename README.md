@@ -18,35 +18,37 @@ cargo build --release
 ./target/release/aye
 ```
 
-## キー操作
+## TUI controls
 
-| キー | 動作 |
+| Key | Action |
 | --- | --- |
-| `1`〜`8` | 画面を選ぶ(Overview、System Info、Resource Usage、AI Agents、LLMs、Services、Projects、Network & Alerts) |
-| `Tab` / `Shift+Tab`、`→` / `←`、`l` / `h` | 次/前の画面へ移る |
-| `↑` / `↓`、`j` / `k` | 行を選ぶ、またはスクロールする |
-| `Enter` | Overviewでは選択行の画面へ移る。AI Agentsでは詳細、またはコンテナの内訳を開閉する。Services、Projects、Network & Alertsでは詳細を開く |
-| `s` | AI Agents、Services、Projects、Network & AlertsのAlertsで並び順を変える |
-| `/` | AI Agents、Services、Network & AlertsのAlertsで絞り込む(画面ごとに別々) |
-| `v` | AI Agentsの表示、またはNetwork & AlertsのInterfacesとAlertsを切り替える |
-| `Esc` | 詳細を閉じる。それ以外ではOverviewへ戻る |
-| `q` / `Ctrl+C` | 終了する |
+| `1`–`8` | Select Overview, System Info, Resource Usage, AI Agents, LLMs, Services, Projects, or Network & Alerts |
+| `Tab` / `Shift+Tab`, `→` / `←`, `l` / `h` | Switch to the next or previous screen |
+| `↑` / `↓`, `j` / `k` | Select a row or scroll the current page |
+| `Enter` | Follow the selected Overview row, expand or collapse an agent container, or open the selected item's details in AI Agents, Services, Projects, and Network & Alerts |
+| `s` | Change sort order in AI Agents, Services, Projects, or the Alerts view |
+| `/` | Filter AI Agents, Services, or Alerts; each screen keeps its own filter |
+| `v` | Cycle Agent, Process, Project, Worktree, and Container views, or switch between Interfaces and Alerts |
+| `Esc` | Close details and return to the selected row, or return to Overview from a list |
+| `q` / `Ctrl+C` | Quit |
 
-AI Agents画面では `v` で表示を切り替え、`s` で並び順を変え、`/` で絞り込みます。フィルター入力中は `Enter` で入力を確定し、`Esc` でフィルターを消去します。終了には `Ctrl+C` を使います。ProjectはRepository単位、Worktreeは作業ツリー単位で、識別できたAgentだけを集計します。同名でも別のRepositoryは別行になり、識別できないAgentは個別に表示します。`Enter` で詳細を確認できます。
+While entering a filter, use `Enter` to apply it or `Esc` to clear it. Use `Ctrl+C` to quit from filter input. Selection follows the same item if updates or sorting move it; if the item disappears, selection moves to a nearby row.
 
-幅97文字未満ではタブを短い名前(Over、Sys、Res、Svc、Proj、Netなど)で表示します。幅64文字未満ではタブを出さず、見出しに画面名を示します。
+### Responsive layout
 
-幅96文字以上では主要パネルを横に並べ、136文字以上ではResourcesのStorageとGPUも横に並べます。狭い端末では一部を縦に積み、上下キーでスクロールできます。端末が低いときのLLMs画面は選択モデルを優先します。24×6より小さい端末では `Terminal too small` と表示します。
+- **Compact (under 120 columns or short windows):** lists prioritize essential columns. Select a row and press `Enter` to scroll its full details. System Info and Resource Usage use `↑` / `↓` to reach sections below the viewport.
+- **Standard (120+ columns with enough height):** AI Agents, Services, Projects, and Network & Alerts show details beside the list. Overview aligns resource, activity, and alert panels on a shared four-column grid; System Info pairs related sections.
+- **Wide (160+ columns):** more room is allocated to names, context, and details. Projects shows worktrees and agents for the selected repository; Interfaces also shows active warnings alongside the interface list.
 
-一覧はCPU使用率の高い順に並び、更新のたびに順番が変わります。選択は、並び替わっても同じAgent、コンテナ、モデルを追います。選んだものが無くなったときだけ、近くの行に移ります。
+Tabs use short names below 97 columns. Below 64, the title identifies the current screen. A terminal smaller than 24×6 shows `Terminal too small`. LLMs prioritizes the selected model when height is limited. The bottom line shows the highest-priority active warning; use `8`, `v`, select a warning, and press `Enter` for the full evidence.
 
-## Services、Projects、Network & Alerts
+## Services, Projects, and Network & Alerts
 
-**Services**はDockerコンテナを、稼働中・停止中・unhealthyの件数、一覧(名前、Image、State、Health、Compose project)、選択中の詳細(Composeのproject/service、短いID、Status(稼働時間の文言)、Health)で示します。Name、State、Health、Compose projectで並び替えと絞り込みができます。HealthはStatusの末尾の `(healthy)`、`(unhealthy)`、`(health: starting)` から判定し、無ければ `unknown` です。一覧は最大1000件です。Dockerを観測できないときは理由を表示し、0件とは表示しません。**systemdのサービスは収集していません。**
+**Services** starts at `Filter: All`, sorted by name with running containers first. The summary keeps running, stopped, and unhealthy counts visible. Use `/` and type `stopped` to show exited, created, and dead containers; clear the filter with `/` and `Esc`. Sort by name, state, health, or Compose project, or filter by those fields. Select a container to see its name, image, state, ID, status or uptime, health, and Compose project and service. Health comes from the Docker status suffix, or is `unknown` when Docker does not report it. The list contains at most 1000 containers; a failed Docker observation is shown with its reason. **systemd services are not collected.**
 
-**Projects**は、Agentの実体を確認できたRepository(ディレクトリの同一性で区別し、同名でも別の行)ごとに、観測されたAgentのいる作業ツリー数、Agent数、CPU、RSS、警告数を示します。Agentがいない作業ツリーは数えません。一部の値が欠ければ合計を出しません。RSSは共有メモリを重複して数えることがあります。確認できないAgent(コンテナ内、Gitでないディレクトリなど)は `Unknown` の1行にまとめ、どのProjectにも含めません。詳細にはブランチ(または `Detached HEAD`)と各AgentのPID、状態、CPU、RSS、稼働時間、警告を示します。`git status` などのGitコマンドは実行しません。
+**Projects** groups live agents by verified repository identity, so repositories with identical names stay separate. Counts cover repositories and worktrees with observed agents. Unknown agents are grouped separately and do not count toward any repository. A total with missing inputs is unavailable; RSS may count shared memory more than once. Details show branches or detached HEAD, worktrees, agent observations, and warnings. AI Agents also has Project and Worktree views for verified groups; unverified agents appear separately in those views. Container names in AI Agents use existing observations with a matching ID; otherwise the short ID is shown. No Git command is run.
 
-**Network & Alerts**のInterfacesは、物理Interfaceを先に、名前、種類、リンク状態、RX／TX、速度、Duplex、MTU、Errors、Dropsを示し、選択中の詳細と物理合計のRX／TX推移を表示します(Ping、DNS、接続の監視はしません)。端末が低いと推移は詳細画面だけに出ます。速度とDuplexは、リンクアップした有線の物理Interfaceでしか読めず、それ以外は `n/a` です。Alertsは警告を、重大度と状態(Active、Unknown、Resolved)の文字、種類、対象とともに示し、詳細には観測値、しきい値、根拠、最初と最後の観測時刻を示します。警告に対する操作はありません。
+**Network & Alerts** lists physical interfaces first. RX/TX charts show physical totals once per view; selected-interface details show its current rates and its cumulative Errors and Drops. In short terminals the charts are available in interface details. Speed and Duplex are only read from physical wired links that are up; other links show `n/a`. Use `v` for the filterable Alerts list, which includes Active, Unknown, and Resolved notices. Details include severity, target, measured value, threshold, evidence, and first and last observation times. There are no alert actions or network probes.
 
 ## 警告
 
