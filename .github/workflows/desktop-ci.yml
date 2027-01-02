@@ -1,0 +1,93 @@
+name: Desktop CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop (Rust 1.88)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          toolchain: '1.88'
+          components: clippy
+          cache: false
+      - name: Build the default release without desktop libraries
+        shell: bash
+        run: |
+          rustc --version
+          cargo build --release --locked
+          if ldd target/release/aye | grep -E 'lib(cairo|pango|gtk|wayland-client)'; then
+            exit 1
+          fi
+      - name: Provision native libraries in the runner's temporary directory
+        shell: bash
+        run: |
+          export CONDA_PKGS_DIRS="$RUNNER_TEMP/aye-conda-cache"
+          export CONDA_REGISTER_ENVS=false
+          "$CONDA/bin/conda" create --yes --prefix "$RUNNER_TEMP/aye-desktop-deps" \
+            --override-channels --channel conda-forge --no-default-packages \
+            'cairo=1.18' 'pango=1.58' 'wayland=1.26'
+      - name: Verify desktop builds and native Wayland
+        shell: bash
+        run: |
+          deps="$RUNNER_TEMP/aye-desktop-deps"
+          export PATH="$deps/bin:$PATH"
+          export PKG_CONFIG_PATH="$deps/lib/pkgconfig:$deps/share/pkgconfig"
+          export LD_LIBRARY_PATH="$deps/lib"
+          pkg-config --modversion cairo pango pangocairo wayland-server
+          cargo clippy --all-targets --locked --features desktop -- -D warnings
+          TMPDIR=/dev/shm cargo test --locked --features desktop -- --test-threads=1
+          cargo build --release --locked --features desktop
+          python3 .github/fixtures/desktop-wayland.py
+
+  gnome-extension:
+    name: GNOME extension
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify extension code and package
+        shell: bash
+        run: |
+          uuid=aye-desktop@yohi.github.io
+          archive="$RUNNER_TEMP/$uuid.shell-extension.zip"
+          for file in "gnome/$uuid/"*.js; do node --check "$file"; done
+          node --test tests/gnome-extension.mjs tests/gnome-shell-lifecycle.mjs
+          (cd "gnome/$uuid" &&
+            zip -q "$archive" metadata.json extension.js connection.js snapshot.js stylesheet.css &&
+            zip -q -j "$archive" ../../LICENSE)
+          python3 - "$archive" "$uuid" <<'PY'
+          import json
+          import sys
+          from zipfile import ZipFile
+
+          with ZipFile(sys.argv[1]) as package:
+              assert sorted(package.namelist()) == [
+                  "LICENSE", "connection.js", "extension.js",
+                  "metadata.json", "snapshot.js", "stylesheet.css",
+              ]
+              assert package.testzip() is None
+              metadata = json.loads(package.read("metadata.json"))
+          assert metadata["uuid"] == sys.argv[2]
+          assert metadata["shell-version"] == ["50"]
+          assert metadata["session-modes"] == ["user"]
+          assert isinstance(metadata["version"], int) and metadata["version"] > 0
+          PY
