@@ -299,7 +299,10 @@ extension ZIP install no autostart entry or user service.
   Rust sends one versioned JSON frame per connection, at
   most 32 KiB, and reads no commands. Both ends check the peer UID. Rust
   verifies a local mode-0700 runtime directory, uses a mode-0600 socket,
-  and rejects symlinks and conflicting sockets. Gio has one in-flight
+  and rejects symlinks and conflicting sockets. Before Gio queries runtime
+  or socket attributes, the extension checks every mount containing the
+  runtime path against the local-filesystem allowlist; missing, malformed,
+  or unrecognized mount information fails closed. Gio has one in-flight
   asynchronous request and a 1.2 s deadline. Only Rust collects data and
   evaluates alerts.
 - The [Shell extension guide](https://gjs.guide/extensions/overview/anatomy.html)

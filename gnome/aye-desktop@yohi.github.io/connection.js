@@ -5,6 +5,55 @@ import {decodeFrame, MAX_FRAME} from './snapshot.js';
 const ATTRS = 'unix::uid,unix::mode';
 const SOCKET = 'aye-gnome.sock';
 const DEADLINE_MS = 1200;
+const LOCAL_FILESYSTEMS = new Set([
+    'ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'f2fs', 'vfat', 'exfat',
+    'ntfs', 'ntfs3', 'tmpfs',
+]);
+
+function mountPath(field) {
+    if (/\\(?!040|011|012|134)/.test(field))
+        return null;
+    return field.replace(/\\([0-7]{3})/g, (_escape, digits) =>
+        String.fromCharCode(Number.parseInt(digits, 8)));
+}
+
+function localRuntimePath(runtime, contents) {
+    const mountInfo = new TextDecoder().decode(contents);
+    const normalizedRuntime = `/${runtime.split('/').filter(part => part && part !== '.').join('/')}`;
+    let matched = false;
+    for (const line of mountInfo.split('\n')) {
+        if (!line)
+            continue;
+        const fields = line.split(' ');
+        const separator = fields.indexOf('-', 6);
+        if (separator < 0 || fields.length <= separator + 1 || !fields[4])
+            return false;
+        const mount = mountPath(fields[4]);
+        if (mount === null)
+            return false;
+        const contains = mount === '/' || normalizedRuntime === mount ||
+            normalizedRuntime.startsWith(`${mount}/`);
+        if (!contains)
+            continue;
+        matched = true;
+        if (!LOCAL_FILESYSTEMS.has(fields[separator + 1]))
+            return false;
+    }
+    return matched;
+}
+
+function readMountInfo(cancellable) {
+    const file = Gio.File.new_for_path('/proc/self/mountinfo');
+    return new Promise((resolve, reject) => {
+        file.load_contents_async(cancellable, (source, result) => {
+            try {
+                resolve(source.load_contents_finish(result)[0]);
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
+}
 
 function query(path, cancellable) {
     const file = Gio.File.new_for_path(path);
@@ -67,6 +116,8 @@ export async function readSnapshot(cancellable) {
     });
     let connection;
     try {
+        if (!localRuntimePath(runtime, await readMountInfo(cancellable)))
+            throw new Error('Unsafe desktop runtime directory');
         if (!check(await query(runtime, cancellable), uid, 0o040700) ||
             !check(await query(path, cancellable), uid, 0o140600))
             throw new Error('Unsafe desktop socket');

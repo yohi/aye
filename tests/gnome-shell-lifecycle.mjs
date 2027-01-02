@@ -161,9 +161,16 @@ test('a stalled read is cancelled at the deadline and its connection is closed',
         close_finish() {},
     };
     fixture.GLib.getenv = () => runtime;
+    fixture.mountInfo = '24 1 0:20 / / rw,relatime - ext4 /dev/test rw\n';
     fixture.GLib.build_filenamev = parts => parts.join('/');
     fixture.Gio.FileQueryInfoFlags = {NOFOLLOW_SYMLINKS: 1};
     fixture.Gio.File = {new_for_path: path => ({
+        load_contents_async(_signal, callback) {
+            callback(this, {});
+        },
+        load_contents_finish() {
+            return [new TextEncoder().encode(fixture.mountInfo), null];
+        },
         query_info_async(_attrs, flags, _priority, _signal, callback) {
             assert.equal(flags, 1);
             callback(this, {
@@ -191,5 +198,68 @@ test('a stalled read is cancelled at the deadline and its connection is closed',
         assert.equal(timers.size, 0);
     } finally {
         fixture.GLib.getenv = originalGetenv;
+        delete fixture.mountInfo;
+    }
+});
+
+test('unverified and remote runtime mounts are rejected before runtime or socket attributes and connect', async () => {
+    const {readSnapshot} = await import('../gnome/aye-desktop@yohi.github.io/connection.js');
+    const originalGetenv = fixture.GLib.getenv;
+    const originalFile = fixture.Gio.File;
+    const originalSocketClient = fixture.Gio.SocketClient;
+    const originalTimeoutAdd = fixture.GLib.timeout_add;
+    const originalSource = fixture.GLib.Source;
+    const runtime = '/run/user/1000';
+    fixture.GLib.getenv = () => runtime;
+    let attrQueries = 0;
+    let connections = 0;
+    fixture.Gio.File = {new_for_path: path => ({
+        load_contents_async(_signal, callback) {
+            callback(this, {});
+        },
+        load_contents_finish() {
+            return [new TextEncoder().encode(fixture.mountInfo), null];
+        },
+        query_info_async(_attrs, _flags, _priority, _signal, callback) {
+            attrQueries++;
+            callback(this, {});
+        },
+        query_info_finish() {
+            return {
+                has_attribute: () => true,
+                get_attribute_uint32: key => key === 'unix::uid' ? 1000 :
+                    path === runtime ? 0o040700 : 0o140600,
+            };
+        },
+    })};
+    fixture.Gio.SocketClient = class {
+        connect_async(_address, _signal, callback) { connections++; callback(this, {}); }
+        connect_finish() { throw new Error('mock connection rejected'); }
+    };
+    fixture.GLib.timeout_add = () => 1;
+    fixture.GLib.Source = {remove() {}};
+    const mountInfo = fsType => `24 1 0:20 / /run/user/1000 rw,nosuid - ${fsType} runtime rw\n`;
+    try {
+        for (const mountInfoText of [
+            '',
+            'not mountinfo\n',
+            mountInfo('nfs4'),
+            mountInfo('fuse.unknown'),
+            `${mountInfo('tmpfs')}25 24 0:30 / /run rw - nfs4 server:/runtime rw\n`,
+        ]) {
+            fixture.mountInfo = mountInfoText;
+            attrQueries = 0;
+            connections = 0;
+            await assert.rejects(readSnapshot({cancel() {}}));
+            assert.equal(attrQueries, 0);
+            assert.equal(connections, 0);
+        }
+    } finally {
+        fixture.GLib.getenv = originalGetenv;
+        fixture.Gio.File = originalFile;
+        fixture.Gio.SocketClient = originalSocketClient;
+        fixture.GLib.timeout_add = originalTimeoutAdd;
+        fixture.GLib.Source = originalSource;
+        delete fixture.mountInfo;
     }
 });
