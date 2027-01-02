@@ -6,6 +6,7 @@ use super::{
         table_row, worded,
     },
 };
+pub(super) use crate::view::verified_repository as verified;
 use crate::{
     collect::{
         agents::{Agent, Environment},
@@ -114,14 +115,6 @@ pub(super) fn path_name(path: &Path) -> String {
             .unwrap_or(path.as_os_str())
             .to_string_lossy(),
     )
-}
-
-pub(super) fn verified(agent: &Agent) -> Option<&Repository> {
-    agent
-        .repository
-        .value
-        .as_deref()
-        .filter(|_| agent.repository.status == Status::Ok && agent.environment == Environment::Host)
 }
 
 pub(super) fn repository_entries(s: &Snapshot, worktree: bool) -> Vec<Entry<'_>> {

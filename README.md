@@ -18,6 +18,24 @@ cargo build --release
 ./target/release/aye
 ```
 
+### Desktop monitor (experimental)
+
+`aye desktop` displays a translucent, click-through summary at the top right
+of a Wayland desktop with `zwlr_layer_shell_v1`. `aye desktop --backend gnome`
+publishes the same dashboard for the experimental GNOME Shell 50 extension.
+Both use the `desktop` feature and the Cairo and Pango development libraries.
+
+```bash
+cargo build --release --locked --features desktop
+./target/release/aye desktop
+```
+
+Use `desktop --with-tui` to open both views from one terminal and share
+collection. Press `Ctrl+C` to stop a foreground desktop monitor. See the
+[desktop monitor guide](docs/desktop-monitor.md) for compatibility, settings,
+[GNOME installation and removal](docs/desktop-monitor.md#try-the-gnome-50-extension),
+autostart, and validation results.
+
 ## TUI controls
 
 | Key | Action |

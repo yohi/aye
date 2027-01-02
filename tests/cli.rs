@@ -23,6 +23,38 @@ fn keys(v: &Value) -> Vec<&str> {
     k
 }
 
+#[cfg(feature = "desktop")]
+#[test]
+fn desktop_reports_missing_wayland_without_entering_the_tui() {
+    let output = Proc::new(env!("CARGO_BIN_EXE_aye"))
+        .arg("desktop")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("Wayland session"));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn desktop_command_fails_with_actionable_error() {
+    let output = if cfg!(feature = "desktop") {
+        aye(&["desktop", "--width", "0"])
+    } else {
+        aye(&["desktop"])
+    };
+    let (exit, stderr) = if cfg!(feature = "desktop") {
+        (2, "--width")
+    } else {
+        (1, "--features desktop")
+    };
+    assert_eq!(output.status.code(), Some(exit));
+    assert!(text(&output.stderr).contains(stderr));
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn status_json_has_state_for_every_value() {
     let o = aye(&["status", "--json"]);

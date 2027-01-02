@@ -325,6 +325,10 @@ pub fn run(store: Arc<Store>) -> io::Result<()> {
     for signal in [SIGINT, SIGTERM, SIGHUP] {
         signal_hook::flag::register(signal, stop.clone())?;
     }
+    run_with_stop(store, &stop)
+}
+
+pub(crate) fn run_with_stop(store: Arc<Store>, stop: &AtomicBool) -> io::Result<()> {
     with_terminal(|terminal| {
         let input = read_input()?;
         let mut app = App::default();
