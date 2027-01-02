@@ -38,7 +38,7 @@ jobs:
           export CONDA_REGISTER_ENVS=false
           "$CONDA/bin/conda" create --yes --prefix "$RUNNER_TEMP/aye-desktop-deps" \
             --override-channels --channel conda-forge --no-default-packages \
-            'cairo=1.18' 'pango=1.58' 'wayland=1.26'
+            'cairo=1.18' 'pango=1.58' 'wayland=1.26' xorg-xorgproto
       - name: Verify desktop builds and native Wayland
         shell: bash
         run: |
@@ -46,7 +46,9 @@ jobs:
           export PATH="$deps/bin:$PATH"
           export PKG_CONFIG_PATH="$deps/lib/pkgconfig:$deps/share/pkgconfig"
           export LD_LIBRARY_PATH="$deps/lib"
+          command -v pkg-config
           pkg-config --modversion cairo pango pangocairo wayland-server
+          pkg-config --cflags --libs cairo pango pangocairo wayland-server
           cargo clippy --all-targets --locked --features desktop -- -D warnings
           TMPDIR=/dev/shm cargo test --locked --features desktop -- --test-threads=1
           cargo build --release --locked --features desktop
