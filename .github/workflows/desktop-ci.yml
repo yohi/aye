@@ -38,7 +38,7 @@ jobs:
           export CONDA_REGISTER_ENVS=false
           "$CONDA/bin/conda" create --yes --prefix "$RUNNER_TEMP/aye-desktop-deps" \
             --override-channels --channel conda-forge --no-default-packages \
-            'cairo=1.18' 'pango=1.58' 'wayland=1.26' xorg-xorgproto
+            'cairo=1.18' 'pango=1.58' 'wayland=1.26' xorg-xorgproto glib-tools
       - name: Verify desktop builds and native Wayland
         shell: bash
         run: |
