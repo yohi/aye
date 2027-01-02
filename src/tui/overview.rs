@@ -8,17 +8,17 @@ use crate::{
     clock::Stamp,
     collect::{
         agents::{AgentKind, Environment},
-        observe::sensors::TempRole,
         ollama::LoadedModel,
         storage::DiskUsage,
     },
     history::History,
     model::{Observed, Status, reason},
-    notices::{NoticeKind, NoticeState, NoticeTarget, Severity},
+    notices::{NoticeKind, NoticeTarget, Severity},
     store::Snapshot,
     view::{
-        Row, active_warnings, agent_count, clean, fit_head, fit_tail, fmt_bytes, no_agents_message,
-        notice_line, percent, placement_name, project_name, short,
+        Row, active_warnings, agent_count, all_alert_sources_observed, clean, fit_head, fit_tail,
+        fmt_bytes, no_agents_message, notice_line, percent, placement_name, project_name,
+        repository_counts, short,
     },
 };
 use ratatui::{
@@ -29,7 +29,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Padding, Paragraph, Widget, Wrap},
 };
-use std::collections::BTreeSet;
 use unicode_width::UnicodeWidthStr;
 
 const BAND_GAP: u16 = 1;
@@ -332,7 +331,7 @@ pub(super) fn draw(
     let mut messages = board.alerts;
     if messages.is_empty() {
         messages.push(Line::styled(
-            if all_sources_observed(s) {
+            if all_alert_sources_observed(s) {
                 "No active alerts"
             } else {
                 "No alerts from available data"
@@ -691,23 +690,6 @@ fn brief(s: &Snapshot, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn repository_counts(s: &Snapshot) -> Option<(usize, usize, &'static str)> {
-    // Stale agents keep no verified repository, so counting them would give 0.
-    match &s.agents.value {
-        Some(list) if s.agents.status == Status::Ok => {
-            let mut repos = BTreeSet::new();
-            let mut trees = BTreeSet::new();
-            for repo in list.agents.iter().filter_map(agents::verified) {
-                repos.insert(repo.id);
-                trees.extend(repo.worktree.as_ref().map(|t| (repo.id, t.id)));
-            }
-            let partial = if list.is_complete() { "" } else { "+" };
-            Some((repos.len(), trees.len(), partial))
-        }
-        _ => None,
-    }
-}
-
 fn repository_summary(s: &Snapshot, label: &str) -> String {
     match repository_counts(s) {
         Some((repos, trees, partial)) => {
@@ -724,7 +706,11 @@ fn warning_counts(s: &Snapshot) -> [String; 2] {
             .count()
     };
     // A count over sources that were not all observed is not the whole count
-    let partial = if all_sources_observed(s) { "" } else { "+?" };
+    let partial = if all_alert_sources_observed(s) {
+        ""
+    } else {
+        "+?"
+    };
     let warnings = format!(
         "Warnings {}{partial} crit, {}{partial} warn",
         count(Severity::Critical),
@@ -833,26 +819,6 @@ fn workload_summary(s: &Snapshot) -> Vec<Line<'static>> {
 
 /// Filesystems, agents and any temperature sensor were read, and no notice is
 /// waiting to be evaluated again
-fn all_sources_observed(s: &Snapshot) -> bool {
-    // a host without sensors is not one that failed to read them
-    let read = |status| matches!(status, Status::Ok | Status::Unsupported);
-    let temperature = read(s.thermal.status)
-        && s.thermal
-            .value
-            .iter()
-            .flat_map(|t| &t.temps)
-            .filter(|t| t.role == TempRole::CpuPackage)
-            .all(|t| read(t.celsius.status));
-    temperature
-        && s.notices.iter().all(|n| n.state != NoticeState::Unknown)
-        && s.mounts.status == Status::Ok
-        && s.agents.status == Status::Ok
-        && s.agents
-            .value
-            .as_ref()
-            .is_some_and(|list| list.is_complete())
-}
-
 fn draw_top_agents(
     buf: &mut Buffer,
     inner: Rect,

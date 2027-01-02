@@ -1,0 +1,9 @@
+{
+  "uuid": "aye-desktop@yohi.github.io",
+  "name": "Aye Desktop Monitor",
+  "description": "Show the local Aye dashboard on the desktop behind application windows.",
+  "version": 1,
+  "shell-version": ["50"],
+  "session-modes": ["user"],
+  "url": "https://github.com/yohi/aye"
+}

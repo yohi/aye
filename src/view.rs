@@ -1,14 +1,19 @@
 use crate::{
     alerts::Alert,
     collect::{
-        agents::{Agent, AgentList, ProcessNode, Project},
+        agents::{Agent, AgentList, Environment, ProcessNode, Project},
+        observe::sensors::TempRole,
         ollama::Placement,
+        repository::Repository,
     },
     model::{Observed, Status, reason},
     notices::{Notice, NoticeState, NoticeTarget, Severity},
     store::Snapshot,
 };
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 use unicode_width::UnicodeWidthStr;
 
 #[allow(clippy::large_enum_variant)]
@@ -287,6 +292,51 @@ pub fn active_warnings(notices: &[Notice]) -> impl Iterator<Item = &Notice> {
     notices
         .iter()
         .filter(|n| n.state == NoticeState::Active && n.severity >= Severity::Warning)
+}
+
+pub(crate) fn verified_repository(agent: &Agent) -> Option<&Repository> {
+    agent
+        .repository
+        .value
+        .as_deref()
+        .filter(|_| agent.repository.status == Status::Ok && agent.environment == Environment::Host)
+}
+
+pub(crate) fn repository_counts(s: &Snapshot) -> Option<(usize, usize, &'static str)> {
+    // Stale agents keep no verified repository, so counting them would give 0.
+    let list = s
+        .agents
+        .value
+        .as_ref()
+        .filter(|_| s.agents.status == Status::Ok)?;
+    let mut repos = BTreeSet::new();
+    let mut trees = BTreeSet::new();
+    for repo in list.agents.iter().filter_map(verified_repository) {
+        repos.insert(repo.id);
+        trees.extend(repo.worktree.as_ref().map(|t| (repo.id, t.id)));
+    }
+    let partial = if list.is_complete() { "" } else { "+" };
+    Some((repos.len(), trees.len(), partial))
+}
+
+pub(crate) fn all_alert_sources_observed(s: &Snapshot) -> bool {
+    // A host without sensors is not one that failed to read them.
+    let read = |status| matches!(status, Status::Ok | Status::Unsupported);
+    let temperature = read(s.thermal.status)
+        && s.thermal
+            .value
+            .iter()
+            .flat_map(|t| &t.temps)
+            .filter(|t| t.role == TempRole::CpuPackage)
+            .all(|t| read(t.celsius.status));
+    temperature
+        && s.notices.iter().all(|n| n.state != NoticeState::Unknown)
+        && s.mounts.status == Status::Ok
+        && s.agents.status == Status::Ok
+        && s.agents
+            .value
+            .as_ref()
+            .is_some_and(|list| list.is_complete())
 }
 
 /// The warnings of one agent

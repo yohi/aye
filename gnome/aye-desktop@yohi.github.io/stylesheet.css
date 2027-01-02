@@ -1,0 +1,19 @@
+.aye-gnome-panel {
+    background-color: rgba(12, 22, 30, 0.86);
+    border: 1px solid rgba(92, 219, 230, 0.45);
+    border-radius: 4px;
+    padding: 12px 13px;
+    color: #e6f5f7;
+    font-size: 12px;
+}
+
+.aye-gnome-panel .aye-row { spacing: 8px; }
+.aye-gnome-panel .aye-title { color: #e6f5f7; font-size: 21px; font-weight: bold; }
+.aye-gnome-panel .aye-heading { color: #5cdbe6; font-size: 11px; font-weight: bold; }
+.aye-gnome-panel .aye-muted { color: #b3ccd6; }
+.aye-gnome-panel .aye-value { color: #e6f5f7; font-family: monospace; font-size: 11px; }
+.aye-gnome-panel .aye-critical { color: #ff8a8c; font-weight: bold; }
+.aye-gnome-panel .aye-warning { color: #ffc76e; font-weight: bold; }
+.aye-gnome-panel .aye-track { background-color: rgba(179, 204, 214, 0.23); }
+.aye-gnome-panel .aye-meter { background-color: #5cdbe6; }
+.aye-gnome-panel .aye-sparkline { color: #5cdbe6; font-family: monospace; font-size: 10px; }

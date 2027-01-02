@@ -16,7 +16,7 @@ use crate::{
         no_agents_message, percent, placement_name, project_name, short,
     },
 };
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -32,6 +32,7 @@ const CLI_FAST: Duration = Duration::from_millis(500);
 const CLI_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const NO_TERMINAL: &str = "aye: the TUI needs a terminal; try 'aye status'";
 const TERMINAL_FAILED: &str = "aye: the terminal could not be used";
+const DESKTOP_WIDTH: u32 = 328;
 
 #[derive(Parser)]
 #[command(name = "aye", about = "Monitor local resources and AI agents")]
@@ -61,6 +62,24 @@ pub enum Command {
     },
     /// Show whether each source can be read, and why not
     Doctor,
+    /// Run the desktop monitor (requires the desktop feature)
+    Desktop {
+        /// Select layer-shell or the GNOME Shell extension publisher
+        #[arg(long, value_enum, default_value = "wayland")]
+        backend: DesktopBackend,
+        /// Panel width in logical pixels
+        #[arg(long, default_value_t = DESKTOP_WIDTH, value_parser = clap::value_parser!(u32).range(240..=420))]
+        width: u32,
+        /// Also open the TUI and share a single collection store
+        #[arg(long)]
+        with_tui: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DesktopBackend {
+    Wayland,
+    Gnome,
 }
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
@@ -75,6 +94,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     if command == Command::Tui && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         let _ = writeln!(io::stderr(), "{NO_TERMINAL}");
         return ExitCode::FAILURE;
+    }
+    if let Command::Desktop {
+        backend,
+        width,
+        with_tui,
+    } = command
+    {
+        return desktop(backend, width, with_tui);
     }
     silence_collector_panics();
     if command == Command::Tui {
@@ -95,6 +122,31 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     emit(&render(command, &store.snapshot()))
 }
 
+#[cfg(feature = "desktop")]
+fn desktop(backend: DesktopBackend, width: u32, with_tui: bool) -> ExitCode {
+    if with_tui && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        let _ = writeln!(io::stderr(), "aye: --with-tui requires a terminal");
+        return ExitCode::FAILURE;
+    }
+    silence_collector_panics();
+    if with_tui {
+        tui::install_panic_hook();
+    }
+    match crate::desktop::run(backend, width, with_tui) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "aye: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "desktop"))]
+fn desktop(_: DesktopBackend, _: u32, _: bool) -> ExitCode {
+    let _ = writeln!(io::stderr(), "aye: rebuild with --features desktop");
+    ExitCode::FAILURE
+}
+
 fn emit(out: &str) -> ExitCode {
     let mut stdout = io::stdout().lock();
     match writeln!(stdout, "{out}").and_then(|()| stdout.flush()) {
@@ -104,10 +156,10 @@ fn emit(out: &str) -> ExitCode {
     }
 }
 
-/// TuiはこのAPIの対象外
+/// TUI and Desktop are not rendered by this API.
 pub fn render(cmd: Command, s: &Snapshot) -> String {
     match cmd {
-        Command::Tui => String::new(),
+        Command::Tui | Command::Desktop { .. } => String::new(),
         Command::Status { json: true } => json!(s).to_string(),
         Command::Status { json: false } => status_text(s),
         Command::Agents { json: true } => json!({
