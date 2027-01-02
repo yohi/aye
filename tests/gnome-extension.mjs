@@ -61,7 +61,7 @@ test('no backend is unavailable; losing a working backend hides old values as st
     const poller = new Poller(async () => {
         const next = sequence.shift();
         if (!next)
-            throw Error('unavailable');
+            throw new Error('unavailable');
         return next;
     }, (value, status) => updates.push([value, status]), () => ({cancel() {}}));
     for (let i = 0; i < 3; i++)
@@ -73,7 +73,7 @@ test('consecutive failures eventually stop connection attempts until the panel i
     let attempts = 0;
     const poller = new Poller(async () => {
         attempts++;
-        throw Error('unavailable');
+        throw new Error('unavailable');
     }, () => {}, () => ({cancel() {}}));
     for (let i = 0; i < 100; i++)
         await poller.tick();

@@ -52,7 +52,7 @@ export default class AyeDesktop extends Extension {
         // Shell actor: Mutter restacks other children of the window group.
         const group = Main.layoutManager._backgroundGroup;
         if (!(group instanceof Meta.BackgroundGroup) || group.get_parent() !== global.window_group)
-            throw Error('Aye Desktop: the GNOME wallpaper group is unavailable');
+            throw new Error('Aye Desktop: the GNOME wallpaper group is unavailable');
         try {
             this.#group = group;
             this.#overview = Main.overview.visible;

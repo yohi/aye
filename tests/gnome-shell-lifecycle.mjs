@@ -149,7 +149,7 @@ test('a stalled read is cancelled at the deadline and its connection is closed',
     const cancellable = {cancel() { this.onCancel(); }};
     const stream = {
         read_bytes_async(_count, _priority, signal, callback) {
-            signal.onCancel = () => callback(this, Error('cancelled'));
+            signal.onCancel = () => callback(this, new Error('cancelled'));
             enteredRead();
         },
         read_bytes_finish(error) { throw error; },

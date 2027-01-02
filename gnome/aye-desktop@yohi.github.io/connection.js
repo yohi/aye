@@ -55,10 +55,10 @@ function check(info, uid, mode) {
 export async function readSnapshot(cancellable) {
     const runtime = GLib.getenv('XDG_RUNTIME_DIR');
     if (!runtime?.startsWith('/') || runtime.split('/').includes('..'))
-        throw Error('Missing desktop runtime directory');
+        throw new Error('Missing desktop runtime directory');
     const path = GLib.build_filenamev([runtime, SOCKET]);
     if (new TextEncoder().encode(path).length >= 108)
-        throw Error('Desktop socket name is too long');
+        throw new Error('Desktop socket name is too long');
     const uid = new Gio.Credentials().get_unix_user();
     let deadline = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEADLINE_MS, () => {
         deadline = 0;
@@ -69,10 +69,10 @@ export async function readSnapshot(cancellable) {
     try {
         if (!check(await query(runtime, cancellable), uid, 0o040700) ||
             !check(await query(path, cancellable), uid, 0o140600))
-            throw Error('Unsafe desktop socket');
+            throw new Error('Unsafe desktop socket');
         connection = await connect(path, cancellable);
         if (connection.get_socket().get_credentials().get_unix_user() !== uid)
-            throw Error('Wrong desktop socket owner');
+            throw new Error('Wrong desktop socket owner');
         const input = connection.get_input_stream();
         const bytes = new Uint8Array(MAX_FRAME + 1);
         let offset = 0;
@@ -83,7 +83,7 @@ export async function readSnapshot(cancellable) {
             bytes.set(chunk, offset);
             offset += chunk.length;
         }
-        throw Error('Desktop snapshot exceeds its size limit');
+        throw new Error('Desktop snapshot exceeds its size limit');
     } finally {
         if (deadline)
             GLib.Source.remove(deadline);

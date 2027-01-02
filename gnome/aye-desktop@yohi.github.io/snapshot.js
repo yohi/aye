@@ -11,7 +11,7 @@ export class StaleFrame extends Error {}
 
 export function decodeFrame(bytes, nowMonotonicMs) {
     if (bytes.length === 0 || bytes.length > MAX_FRAME)
-        throw Error(INVALID);
+        throw new Error(INVALID);
     const frame = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
     if (!frame || frame.version !== 1 || !Number.isInteger(frame.width) ||
         frame.width < 240 || frame.width > 420 || !states.has(frame.freshness) ||
@@ -19,7 +19,7 @@ export function decodeFrame(bytes, nowMonotonicMs) {
         !validText(frame.alert_counts) || !validAlert(frame.alert) ||
         !Array.isArray(frame.sections) || frame.sections.length > 5 ||
         !frame.sections.every(validSection))
-        throw Error(INVALID);
+        throw new Error(INVALID);
     const age = nowMonotonicMs - frame.generated_monotonic_ms;
     if (age < 0 || age > MAX_AGE_MS)
         throw new StaleFrame('Stale desktop snapshot');
